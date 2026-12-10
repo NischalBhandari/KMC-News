@@ -1,0 +1,46 @@
+# Secrets / local config (keep .env.example tracked)
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+*.egg
+build/
+dist/
+.eggs/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Scraped data: downloaded notices, images/PDFs, OCR output, logs
+data/
+downloads/
+ocr_output/
+*.log
+logs/
+
+# Local Postgres data (if not using the Docker named volume)
+pgdata/
+postgres-data/
+
+# Model caches
+.cache/
+models/
+
+# IDE / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini

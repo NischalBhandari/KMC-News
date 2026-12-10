@@ -1,0 +1,109 @@
+# kmc-rag
+
+Scrapes official notices from **Kathmandu Metropolitan City** ([kathmandu.gov.np/np/notices](https://kathmandu.gov.np/np/notices)),
+OCRs them (most are scanned Nepali letters), embeds them with a multilingual model and stores them in
+**Postgres + pgvector**, so an LLM or an **MCP server** can answer "what's happening at KMC today?" with citations.
+
+```
+kathmandu.gov.np ──scrape──▶ notices + attachments (Postgres)
+                                 │
+         files.kathmandu.gov.np ─┘──download──▶ data/files/*.jpg|pdf
+                                                   │
+                                   PDF text / Tesseract nep OCR
+                                                   │
+                                  chunk ─▶ bge-m3 embeddings ─▶ pgvector (HNSW)
+                                                                     │
+                                                  MCP server: latest_kmc_notices / search_kmc_notices
+```
+
+## What the site looks like (checked Dec 2026)
+
+| Thing | Where |
+|---|---|
+| Notice list | `/np/notices?page=N`: server-rendered, 20 per page, ~178 pages (back to 2021) |
+| Notice page | `/np/notices/<slug>`: title in `og:title`, timestamp in `article:published_time` |
+| The actual notice | attachments on `files.kathmandu.gov.np/uploads/medias/YYYY/MM/<hash>.jpg|png|pdf`, **mostly scanned images** |
+| robots.txt | allows pages and `/api/v1/files/`, disallows `/api/`, `*/search`, `*/dashboard`, `*/auth` |
+
+The scraper reads robots.txt, identifies itself, waits `REQUEST_DELAY` seconds (default 2s) between requests, backs off on errors and
+only fetches pages it hasn't seen. The first run backfills about 3,500 notices (~2-4 hours at 2s/request); daily runs take a minute.
+
+## Setup (Windows)
+
+1. **Python 3.11+** and **Docker Desktop**.
+2. **Tesseract OCR with Nepali**: install the UB Mannheim build
+   (https://github.com/UB-Mannheim/tesseract/wiki) and tick **Nepali** under "Additional language data".
+   For better accuracy, replace `nep.traineddata` in `C:\Program Files\Tesseract-OCR\tessdata` with the one from
+   https://github.com/tesseract-ocr/tessdata_best.
+3. In `D:\kmc_rag`:
+   ```powershell
+   py -3.11 -m venv .venv
+   .\.venv\Scripts\Activate.ps1
+   pip install -e .[dev]
+   copy .env.example .env          # check TESSERACT_CMD
+   docker compose up -d            # Postgres 17 + pgvector on localhost:5433
+   kmc-rag init-db
+   pytest                          # parser + chunking tests
+   ```
+   For a GPU (faster embeddings), install the CUDA build of PyTorch first:
+   `pip install torch --index-url https://download.pytorch.org/whl/cu124`.
+
+## Usage
+
+```powershell
+kmc-rag scrape --max-pages 2     # try it on the newest 40 notices first
+kmc-rag extract                  # OCR / PDF text
+kmc-rag embed                    # first time downloads bge-m3 (~2.3 GB)
+kmc-rag latest --days 1          # what was published today
+kmc-rag search "फोहोर व्यवस्थापन" --since-days 30
+kmc-rag search "road construction tender" -k 5
+
+kmc-rag run                      # scrape + extract + embed (what the daily job runs)
+```
+
+Check OCR quality before embedding everything:
+```sql
+SELECT left(text, 300), ocr_conf FROM attachments ORDER BY ocr_conf NULLS FIRST LIMIT 20;
+```
+Then `kmc-rag embed --min-conf 40` to skip unreadable scans (their titles are still indexed).
+
+### Daily schedule
+
+Task Scheduler → Create Basic Task → Daily, 7:00 → Start a program:
+`powershell.exe` with arguments `-ExecutionPolicy Bypass -File D:\kmc_rag\scripts\daily.ps1`.
+Docker Desktop must be running (enable "Start Docker Desktop when you sign in").
+
+### MCP server (Claude Desktop)
+
+Add to `%APPDATA%\Claude\claude_desktop_config.json`:
+```json
+{
+  "mcpServers": {
+    "kmc-notices": {
+      "command": "D:\\kmc_rag\\.venv\\Scripts\\python.exe",
+      "args": ["-m", "kmc_rag.mcp_server"],
+      "cwd": "D:\\kmc_rag"
+    }
+  }
+}
+```
+Tools: `latest_kmc_notices(days, limit)` and `search_kmc_notices(query, k, since_days)`. Every result carries the
+source URL and publish time so answers can cite the original notice.
+
+## Design notes
+
+- **Incremental:** `notices.url` is unique; listing pages are walked newest-first and the crawl stops at the first page with
+  nothing new. Only notices without chunks are embedded.
+- **Citations:** each chunk stores `source_url` and `published_at`; each chunk is prefixed with the notice title, office and
+  BS date so it makes sense on its own.
+- **Nepali text:** Tesseract `nep` outputs Unicode Devanagari directly. Legacy-font (Preeti) PDFs are detected and OCR'd instead of
+  trusting their broken text layer. The OCR step fixes `|` misread as the danda `।`.
+- **Embeddings:** `BAAI/bge-m3` (1024-d, multilingual, handles Nepali and English queries). Change `EMBED_MODEL` and `EMBED_DIM` and the
+  `vector(1024)` column together.
+
+## Roadmap
+
+- Better OCR for low-res scans (try PaddleOCR / Surya / a vision LLM and compare on a labelled sample)
+- BS ↔ AD date handling for date-range questions
+- Hybrid search (Postgres full-text + vector) and a reranker
+- More sources: OPMCM cabinet decisions (WordPress), Nepal Gazette (rajpatra.dop.gov.np), ministries

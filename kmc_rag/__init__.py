@@ -1,0 +1,1 @@
+"""KMC notices RAG pipeline."""

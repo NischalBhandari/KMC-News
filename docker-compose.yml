@@ -1,0 +1,16 @@
+services:
+  db:
+    image: pgvector/pgvector:pg17
+    container_name: kmc_rag_db
+    environment:
+      POSTGRES_USER: kmc
+      POSTGRES_PASSWORD: kmc
+      POSTGRES_DB: kmc_rag
+    ports:
+      - "5433:5432"   # 5433 on the host so it won't clash with a local Postgres
+    volumes:
+      - kmc_rag_pg:/var/lib/postgresql/data
+      - ./schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    restart: unless-stopped
+volumes:
+  kmc_rag_pg:
