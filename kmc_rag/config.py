@@ -13,7 +13,13 @@ class Settings:
     data_dir: Path = Path(os.getenv("DATA_DIR", "data"))
     request_delay: float = float(os.getenv("REQUEST_DELAY", "2.0"))
     tesseract_cmd: str = os.getenv("TESSERACT_CMD", "")
-    ocr_langs: str = os.getenv("OCR_LANGS", "nep+eng")
+    # Nepali only by default: adding eng makes Tesseract read Devanagari digits
+    # as Latin letters (२०८३ -> "RORR").
+    ocr_langs: str = os.getenv("OCR_LANGS", "nep")
+    # Folder with tessdata_best models (scripts/install_tessdata_best.sh); empty = system default
+    tessdata_dir: str = os.getenv("TESSDATA_DIR", "")
+    # Cap OCR'd pages per PDF so a 200-page budget book doesn't stall a small server
+    ocr_max_pages: int = int(os.getenv("OCR_MAX_PAGES", "20"))
     embed_model: str = os.getenv("EMBED_MODEL", "BAAI/bge-m3")
     embed_dim: int = int(os.getenv("EMBED_DIM", "1024"))
     base_url: str = "https://kathmandu.gov.np"

@@ -1,9 +1,14 @@
-"""Text extraction: PDF text layer when present, otherwise Nepali OCR.
+"""Text extraction for KMC attachments.
 
-Most KMC notices are scanned JPG/PNG letters, so OCR is the main path.
-Tesseract with the `nep` traineddata gives Unicode Devanagari directly, so
-legacy-font (Preeti) conversion is only needed for PDFs whose text layer is
-in a legacy font (see looks_like_preeti).
+* PDF  -> use the text layer if it is real Unicode Nepali; if the layer is
+          mis-encoded (legacy fonts such as Preeti/Kantipur, or a broken
+          ToUnicode map giving "महानगरपाǓलका", "काय[पाǓलका") render the pages
+          and OCR them instead.
+* JPG/PNG -> Tesseract (Nepali model, tessdata_best recommended) after
+          grayscale / upscale / denoise / Otsu binarisation.
+* DOCX -> python-docx (paragraphs + tables).
+
+Light enough for a 4 GB machine: pages are rendered and OCR'd one at a time.
 """
 from __future__ import annotations
 
@@ -13,7 +18,7 @@ from pathlib import Path
 
 import pymupdf as fitz
 import pytesseract
-from PIL import Image, ImageOps
+from PIL import Image, ImageFilter, ImageOps
 
 from .config import settings
 from .db import connect
@@ -23,23 +28,107 @@ log = logging.getLogger(__name__)
 if settings.tesseract_cmd:
     pytesseract.pytesseract.tesseract_cmd = settings.tesseract_cmd
 
-DEVANAGARI = re.compile(r"[ऀ-ॿ]")
+DEVANAGARI = re.compile(r"[\u0900-\u097f]")
+# Characters that never belong in Nepali/English notices but show up when a PDF
+# font's glyph->Unicode map is broken (Latin-1 supplement / Latin Extended / IPA).
+MOJIBAKE = re.compile(r"[\u00c0-\u02af]")
+BRACKET_IN_WORD = re.compile(r"[\u0900-\u097f][\[\]]|[\[\]][\u0900-\u097f]")
+LATIN_WORD = re.compile(r"^[A-Za-z]{1,2}$")
+
+IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff", ".bmp"}
+
+
+# ---------------------------------------------------------------- PDF text checks
+def is_broken_text(text: str) -> bool:
+    """True if a PDF text layer is mis-encoded and should be OCR'd instead."""
+    letters = [c for c in text if c.isalpha()]
+    if len(letters) < 20:
+        return False
+    deva = sum(1 for c in letters if DEVANAGARI.match(c))
+    moji = len(MOJIBAKE.findall(text))
+    brackets = len(BRACKET_IN_WORD.findall(text))
+    if deva:
+        # Real Nepali text has essentially none of these.
+        if moji >= 3 and moji / len(letters) > 0.002:
+            return True
+        if brackets >= 3:
+            return True
+        return False
+    return looks_like_preeti(text)
+
+
+def looks_like_preeti(text: str) -> bool:
+    """Legacy-font Nepali (Preeti etc.) is Latin gibberish full of symbols."""
+    if DEVANAGARI.search(text):
+        return False
+    words = re.findall(r"\S+", text)
+    if len(words) < 10:
+        return False
+    odd = sum(1 for w in words if re.search(r"[{}|\]\[\;'\"]|[a-z][A-Z]{1}[a-z]", w))
+    return odd / len(words) > 0.25
+
+
+# ---------------------------------------------------------------- image OCR
+def otsu_threshold(img: Image.Image) -> int:
+    hist = img.histogram()[:256]
+    total = sum(hist)
+    sum_all = sum(i * h for i, h in enumerate(hist))
+    sum_b = w_b = 0
+    best, thresh = 0.0, 127
+    for t in range(256):
+        w_b += hist[t]
+        if w_b == 0:
+            continue
+        w_f = total - w_b
+        if w_f == 0:
+            break
+        sum_b += t * hist[t]
+        m_b, m_f = sum_b / w_b, (sum_all - sum_b) / w_f
+        between = w_b * w_f * (m_b - m_f) ** 2
+        if between > best:
+            best, thresh = between, t
+    return thresh
 
 
 def preprocess(img: Image.Image) -> Image.Image:
+    """Grayscale -> upscale small scans (~2x) -> denoise -> contrast -> Otsu binarise."""
     img = ImageOps.exif_transpose(img).convert("L")
-    # Upscale small scans; tesseract likes ~300 DPI text height.
-    if img.width < 1800:
-        scale = 1800 / img.width
+    if img.width < 2000:  # KMC scans are ~1131 px wide (~135 DPI on A4)
+        scale = min(2.5, 2400 / img.width)
         img = img.resize((int(img.width * scale), int(img.height * scale)), Image.LANCZOS)
-    return ImageOps.autocontrast(img)
+    img = img.filter(ImageFilter.MedianFilter(3))
+    img = ImageOps.autocontrast(img, cutoff=1)
+    t = otsu_threshold(img)
+    return img.point(lambda p: 255 if p > t else 0, mode="1").convert("L")
+
+
+def tesseract_config() -> str:
+    cfg = "--oem 1 --psm 3 --dpi 300 -c preserve_interword_spaces=1"
+    d = Path(settings.tessdata_dir) if settings.tessdata_dir else None
+    if d is not None:
+        missing = [l for l in settings.ocr_langs.split("+") if not (d / f"{l}.traineddata").exists()]
+        if missing:
+            _warn_once(f"TESSDATA_DIR={d} lacks {missing}; using system tessdata "
+                       "(run scripts/install_tessdata_best.sh for better accuracy)")
+        else:
+            cfg += f' --tessdata-dir "{d.resolve()}"'
+    return cfg
+
+
+_warned: set[str] = set()
+
+
+def _warn_once(msg: str) -> None:
+    if msg not in _warned:
+        _warned.add(msg)
+        log.warning(msg)
 
 
 def ocr_image(img: Image.Image) -> tuple[str, float]:
     """One tesseract pass; rebuild lines from word boxes and average confidence."""
     img = preprocess(img)
     data = pytesseract.image_to_data(
-        img, lang=settings.ocr_langs, config="--psm 3", output_type=pytesseract.Output.DICT
+        img, lang=settings.ocr_langs, config=tesseract_config(), output_type=pytesseract.Output.DICT
     )
     lines: dict[tuple, list[str]] = {}
     confs: list[float] = []
@@ -57,71 +146,140 @@ def ocr_image(img: Image.Image) -> tuple[str, float]:
             text.append("")
         text.append(" ".join(lines[key]))
         prev_block = key[:2]
-    return clean_text("\n".join(text)), (sum(confs) / len(confs) if confs else 0.0)
+    return clean_ocr("\n".join(text)), (sum(confs) / len(confs) if confs else 0.0)
 
 
-def looks_like_preeti(text: str) -> bool:
-    """Legacy-font text shows up as Latin gibberish with no Devanagari."""
-    letters = [c for c in text if c.isalpha()]
-    return bool(letters) and not DEVANAGARI.search(text) and sum(c in "{}|]\\[" for c in text) > 5
+def clean_ocr(text: str) -> str:
+    """Drop OCR noise: junk-only lines ("ae", "=f") and 1-2 letter Latin
+    fragments inside Nepali lines ("we पाँ"). English words (Vehicle) stay."""
+    # Tesseract often reads the danda (।) as a pipe after Devanagari text.
+    # Between Nepali digits a pipe is a misread date slash: २०८३/०८|२० -> २०८३/०८/२०
+    text = re.sub(r"(?<=[\u0966-\u096F])\s*[|\u0964]\s*(?=[\u0966-\u096F])", "/", text)
+    text = re.sub(r"(?<=[\u0900-\u097F])\s*\|", "\u0964", text)
+    out = []
+    for line in clean_text(text).split("\n"):
+        letters = [c for c in line if c.isalnum()]
+        has_deva = bool(DEVANAGARI.search(line))
+        if line.strip() and not has_deva and len(letters) <= 3:
+            continue  # e.g. "ae", "=f", "|"
+        if has_deva:
+            deva = len(DEVANAGARI.findall(line))
+            latin = len(re.findall(r"[A-Za-z]", line))
+            if deva / (deva + latin) >= 0.5:
+                line = " ".join(w for w in line.split(" ") if not LATIN_WORD.match(w))
+                line = re.sub(r"(?<=\s)[=~_^`]+(?=\s)|^[=~_^`]+\s*", "", line)
+        out.append(line.strip())
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip()
 
 
+# ---------------------------------------------------------------- file types
 def extract_pdf(path: Path) -> tuple[str, str, float | None]:
-    doc = fitz.open(path)
-    text = "\n".join(page.get_text() for page in doc).strip()
-    if len(text) > 100 and not looks_like_preeti(text):
-        return clean_text(text), "pdf-text", None
-    # Scanned PDF (or legacy font): rasterise and OCR every page.
-    parts, confs = [], []
-    for page in doc:
-        pix = page.get_pixmap(dpi=300)
-        img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
-        t, c = ocr_image(img)
-        parts.append(t)
-        confs.append(c)
+    with fitz.open(path) as doc:
+        text = "\n".join(page.get_text() for page in doc).strip()
+        if len(text) > 100 and not is_broken_text(text):
+            return clean_text(text), "pdf-text", None
+        if text:
+            log.info("%s: text layer looks broken, OCR'ing pages instead", path.name)
+        parts, confs = [], []
+        for i, page in enumerate(doc):
+            if i >= settings.ocr_max_pages:
+                log.warning("%s: OCR stopped at %d pages (OCR_MAX_PAGES)", path.name, i)
+                break
+            pix = page.get_pixmap(dpi=300, colorspace=fitz.csGRAY)
+            img = Image.frombytes("L", (pix.width, pix.height), pix.samples)
+            del pix
+            t, c = ocr_image(img)
+            parts.append(t)
+            confs.append(c)
     return "\n\n".join(parts), "ocr", (sum(confs) / len(confs) if confs else None)
+
+
+def extract_docx(path: Path) -> tuple[str, str, float | None]:
+    import docx  # python-docx
+
+    d = docx.Document(str(path))
+    parts = [p.text for p in d.paragraphs if p.text.strip()]
+    for table in d.tables:
+        for row in table.rows:
+            cells = [c.text.strip() for c in row.cells]
+            if any(cells):
+                parts.append(" | ".join(cells))
+    return clean_text("\n".join(parts)), "docx", None
+
+
+class Unsupported(Exception):
+    pass
 
 
 def extract_file(path: Path) -> tuple[str, str, float | None]:
     ext = path.suffix.lower()
     if ext == ".pdf":
         return extract_pdf(path)
-    if ext in {".jpg", ".jpeg", ".png", ".webp"}:
+    if ext in IMAGE_EXTS:
         with Image.open(path) as img:
             text, conf = ocr_image(img)
         return text, "ocr", conf
-    raise ValueError(f"unsupported file type: {ext}")
+    if ext == ".docx":
+        return extract_docx(path)
+    raise Unsupported(ext)
 
 
 def clean_text(text: str) -> str:
-    text = text.replace("‌", "").replace("‍", "")  # zero-width joiners
-    # Tesseract often reads the danda (।) as a pipe after Devanagari text.
-    text = re.sub(r"(?<=[ऀ-ॿ])\s*\|", "।", text)
+    text = text.replace("\u200c", "").replace("\u200d", "")  # zero-width joiners
     text = re.sub(r"[ \t]+", " ", text)
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()
 
 
-def run(limit: int | None = None) -> int:
+# ---------------------------------------------------------------- DB runner
+def run(limit: int | None = None, redo: bool = False, only_method: str | None = None,
+        below_conf: float | None = None) -> int:
+    """Extract text for downloaded attachments.
+
+    Failures and unsupported types (.doc, .xls ...) are recorded with
+    extracted_at set, so they never block embedding of their notice.
+    With redo=True already-processed files are done again and the chunks of
+    their notices are deleted so `embed` re-embeds them.
+    """
+    where = ["local_path IS NOT NULL"]
+    params: list = []
+    if redo:
+        if only_method == "failed":
+            where.append("text_method LIKE 'failed%%'")
+        elif only_method:
+            where.append("text_method = %s")
+            params.append(only_method)
+        if below_conf is not None:
+            where.append("ocr_conf < %s")
+            params.append(below_conf)
+    else:
+        where.append("extracted_at IS NULL")
+    sql = f"SELECT id, notice_id, local_path FROM attachments WHERE {' AND '.join(where)} ORDER BY id"
+    if limit:
+        sql += f" LIMIT {int(limit)}"
+
     done = 0
     with connect() as conn:
-        rows = conn.execute(
-            """SELECT id, local_path FROM attachments
-               WHERE local_path IS NOT NULL AND extracted_at IS NULL
-               ORDER BY id""" + (" LIMIT %s" % int(limit) if limit else "")
-        ).fetchall()
-        for att_id, local_path in rows:
+        rows = conn.execute(sql, params).fetchall()
+        log.info("%d files to extract", len(rows))
+        for att_id, notice_id, local_path in rows:
             try:
                 text, method, conf = extract_file(Path(local_path))
+            except Unsupported as e:
+                text, method, conf = None, "unsupported", None
+                log.info("skip %s (unsupported type %s)", local_path, e)
             except Exception as e:
+                text, method, conf = None, f"failed: {type(e).__name__}", None
                 log.error("extract %s: %s", local_path, e)
-                continue
             conn.execute(
                 """UPDATE attachments SET text = %s, text_method = %s, ocr_conf = %s,
                        extracted_at = now() WHERE id = %s""",
                 (text, method, conf, att_id),
             )
+            if redo:
+                conn.execute("DELETE FROM chunks WHERE notice_id = %s", (notice_id,))
             conn.commit()
             done += 1
-            log.info("extracted %s (%s, conf=%s, %d chars)", local_path, method, conf, len(text))
+            log.info("extracted %s (%s, conf=%s, %d chars)", Path(local_path).name, method,
+                     None if conf is None else round(conf, 1), len(text or ""))
     return done

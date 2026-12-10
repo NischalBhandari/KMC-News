@@ -14,6 +14,12 @@ def main() -> None:
     sp.add_argument("--full", action="store_true", help="don't stop at the first fully-known page")
     ep = sub.add_parser("extract", help="PDF text / OCR for downloaded files")
     ep.add_argument("--limit", type=int)
+    ep.add_argument("--redo", action="store_true",
+                    help="re-extract files that were already processed (their notices get re-embedded)")
+    ep.add_argument("--only-method", choices=["pdf-text", "ocr", "docx", "failed", "unsupported"],
+                    help="with --redo: only re-extract files previously handled this way")
+    ep.add_argument("--below-conf", type=float,
+                    help="with --redo: only re-extract OCR results below this confidence")
     mp = sub.add_parser("embed", help="chunk + embed notices into pgvector")
     mp.add_argument("--min-conf", type=float, default=0.0, help="skip OCR text below this confidence")
     rp = sub.add_parser("run", help="scrape + extract + embed (for the daily schedule)")
@@ -37,7 +43,8 @@ def main() -> None:
         print(scrape(max_pages=a.max_pages, full=a.full))
     elif a.cmd == "extract":
         from .extract import run
-        print(f"extracted {run(limit=a.limit)} files")
+        n = run(limit=a.limit, redo=a.redo, only_method=a.only_method, below_conf=a.below_conf)
+        print(f"extracted {n} files")
     elif a.cmd == "embed":
         from .embed import run
         print(f"embedded {run(min_conf=a.min_conf)} notices")

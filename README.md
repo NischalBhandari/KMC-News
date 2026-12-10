@@ -48,6 +48,34 @@ only fetches pages it hasn't seen. The first run backfills about 3,500 notices (
    For a GPU (faster embeddings), install the CUDA build of PyTorch first:
    `pip install torch --index-url https://download.pytorch.org/whl/cu124`.
 
+## Setup (Linux server, e.g. Ubuntu 24.04)
+
+```bash
+sudo apt install -y tesseract-ocr tesseract-ocr-nep python3-venv
+python3 -m venv .venv && . .venv/bin/activate
+pip install -e .[dev]
+cp .env.example .env                       # TESSERACT_CMD empty, OCR_LANGS=nep
+bash scripts/install_tessdata_best.sh     # better Nepali model into ./tessdata
+docker compose up -d && kmc-rag init-db
+```
+
+## OCR notes
+
+- Use `OCR_LANGS=nep` only. With `nep+eng`, Tesseract reads Nepali digits as Latin letters (`२०८३` → `RORR`).
+  English words in notices still come through fine with the Nepali model.
+- Images are converted to grayscale, small scans are upscaled about 2x, then denoised and binarised (Otsu) before OCR.
+- PDFs whose text layer is mis-encoded (`महानगरपाǓलका`, `काय[पाǓलका`, Preeti gibberish) are detected and OCR'd page by page
+  (at most `OCR_MAX_PAGES`, default 20).
+- `.docx` attachments are read with python-docx. Other types (`.doc`, `.xls`) are marked `unsupported` so they don't block embedding.
+- Re-process after changing OCR settings (this also deletes those notices' chunks so `embed` redoes them):
+  ```bash
+  kmc-rag extract --redo --only-method ocr        # all OCR results
+  kmc-rag extract --redo --below-conf 75          # only weak ones
+  kmc-rag extract --redo --only-method pdf-text   # re-check PDF text layers
+  kmc-rag extract --redo --only-method failed
+  kmc-rag embed
+  ```
+
 ## Usage
 
 ```powershell

@@ -29,6 +29,9 @@ ocr_output/
 *.log
 logs/
 
+# Tesseract models downloaded by scripts/install_tessdata_best.sh
+tessdata/
+
 # Local Postgres data (if not using the Docker named volume)
 pgdata/
 postgres-data/
