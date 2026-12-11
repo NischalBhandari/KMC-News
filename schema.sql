@@ -76,8 +76,8 @@ CREATE TABLE IF NOT EXISTS legal_document (
     year_bs           INT,
     date_bs           TEXT,            -- listing date as shown on the site
     published_at      TIMESTAMPTZ,
-    status            TEXT NOT NULL DEFAULT 'unknown',  -- in_force, amended, superseded, repealed, unknown
-    status_source     TEXT,            -- auto | manual
+    status            TEXT NOT NULL DEFAULT 'unknown',  -- in_force, amended, superseded, repealed, duplicate, unknown
+    status_source     TEXT,            -- auto | curated | manual
     status_note       TEXT,
     status_checked_at TIMESTAMPTZ,
     parsed_at         TIMESTAMPTZ,
@@ -147,3 +147,8 @@ CREATE INDEX IF NOT EXISTS chunks_tsv ON chunks USING gin (content_tsv);
 CREATE INDEX IF NOT EXISTS chunks_trgm ON chunks USING gin (content gin_trgm_ops);
 CREATE UNIQUE INDEX IF NOT EXISTS chunks_provision_uniq ON chunks (provision_id, chunk_index) WHERE provision_id IS NOT NULL;
 ALTER TABLE legal_rule ADD COLUMN IF NOT EXISTS attribute TEXT;
+
+-- v0.5: duplicates and content hashes
+ALTER TABLE legal_document ADD COLUMN IF NOT EXISTS content_hash TEXT;
+ALTER TABLE legal_document ADD COLUMN IF NOT EXISTS duplicate_of BIGINT REFERENCES legal_document(id) ON DELETE SET NULL;
+CREATE INDEX IF NOT EXISTS legal_document_hash ON legal_document (content_hash);

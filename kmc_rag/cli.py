@@ -45,6 +45,8 @@ def main() -> None:
     lp_ = lsub.add_parser("parse", help="split extracted laws into provisions + numeric rules, link versions")
     lp_.add_argument("--redo", action="store_true")
     lsub.add_parser("embed", help="embed parsed law provisions")
+    lsub.add_parser("refresh", help="re-classify, remove duplicates, mark repealed/superseded laws "
+                                    "(no OCR or embedding; run on the server)")
     ll_ = lsub.add_parser("list", help="list laws with status")
     ll_.add_argument("--status")
     lst = lsub.add_parser("status", help="set a law's status by hand (wins over automatic status)")
@@ -125,6 +127,8 @@ def main() -> None:
         elif a.law_cmd == "embed":
             from .embed import run_laws
             print(f"embedded {run_laws()} laws")
+        elif a.law_cmd == "refresh":
+            print(json.dumps(laws.refresh(), ensure_ascii=False, indent=2))
         elif a.law_cmd == "list":
             from .db import connect
             with connect() as conn:

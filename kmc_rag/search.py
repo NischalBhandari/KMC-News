@@ -9,6 +9,7 @@ from .db import connect
 from .query_embed import encode_query
 
 RRF_K = 60
+OLD_LAW_FACTOR = 0.5   # superseded/repealed text (only shown with include_superseded) ranks lower
 CANDIDATES = 50
 TOKEN_SPLIT = re.compile(r"[\s,.;:!?।|()\[\]{}\"'“”‘’/\\\-–—]+")
 STOP = {"के", "को", "का", "की", "मा", "र", "छ", "हो", "कति", "कसरी", "the", "a", "of", "in", "for", "is", "what", "how"}
@@ -21,7 +22,7 @@ def tokens(q: str) -> list[str]:
 
 
 def _filters(scope: str, since_days: int | None, include_superseded: bool) -> tuple[str, list]:
-    where, params = ["TRUE"], []
+    where, params = ["(d.id IS NULL OR d.duplicate_of IS NULL)"], []
     if scope == "notices":
         where.append("c.provision_id IS NULL")
     elif scope == "laws":
@@ -72,8 +73,7 @@ def search(query: str, k: int = 8, since_days: int | None = None, scope: str = "
                 [toks, phrase, *params, f"%{phrase}%", CANDIDATES]).fetchall()
             for r, (cid, _) in enumerate(lex):
                 ranks[cid] = ranks.get(cid, 0) + 1 / (RRF_K + r + 1)
-        top = sorted(ranks.items(), key=lambda x: -x[1])[:k]
-        if not top:
+        if not ranks:
             return []
         rows = conn.execute(
             """SELECT c.id, c.content, c.source_url, c.published_at, c.provision_id,
@@ -84,18 +84,33 @@ def search(query: str, k: int = 8, since_days: int | None = None, scope: str = "
                LEFT JOIN notices n ON n.id = c.notice_id
                LEFT JOIN legal_provision p ON p.id = c.provision_id
                LEFT JOIN legal_document d ON d.id = c.legal_doc_id
-               WHERE c.id = ANY(%s)""", ([cid for cid, _ in top],)).fetchall()
-    by_id = {r[0]: r for r in rows}
-    out = []
-    for cid, score in top:
-        r = by_id[cid]
+               WHERE c.id = ANY(%s)""", (list(ranks),)).fetchall()
+        by_id = {r[0]: r for r in rows}
+        repealers = _repealers(conn, {r[7] for r in rows if r[13] in ("superseded", "repealed")})
+    for cid, r in by_id.items():
+        if r[13] in ("superseded", "repealed"):
+            ranks[cid] *= OLD_LAW_FACTOR
+    out, seen = [], set()
+    for cid, score in sorted(ranks.items(), key=lambda x: -x[1]):
+        if len(out) >= k:
+            break
+        r = by_id.get(cid)
+        if r is None:
+            continue
+        key = _dedupe_key(r[1])
+        if key in seen:
+            continue  # same text from a re-published copy or a repeated section
+        seen.add(key)
         item = {"score": round(score, 4), "url": r[2], "published_at": r[3].isoformat() if r[3] else None,
                 "text": r[1], "retrieval": "hybrid" if qv is not None else "keyword-only"}
         if r[4] is None:
             item.update(kind="notice", title=r[5], office=r[6])
         else:
             warn = []
-            if r[13] in ("amended", "unknown", "superseded", "repealed"):
+            if r[13] in ("superseded", "repealed"):
+                warn.append(f"{r[13].upper()}: no longer in force" + (f" ({r[14]})" if r[14] else "")
+                            + "; do not rely on this text, cite the newer law instead")
+            elif r[13] in ("amended", "unknown"):
                 warn.append(f"status: {r[13]}" + (f" ({r[14]})" if r[14] else ""))
             if r[18] and "ocr" in r[18]:
                 warn.append("text comes from OCR of a scan; check the original")
@@ -103,7 +118,28 @@ def search(query: str, k: int = 8, since_days: int | None = None, scope: str = "
                         year_bs=r[12], status=r[13], status_checked_at=r[15].isoformat() if r[15] else None,
                         provision=" ".join(x for x in (r[16], r[17]) if x), warnings=warn,
                         citation=f"{r[8]}, {r[16] or ''}".strip(", "))
+            if r[7] in repealers:
+                item["replaced_by"] = repealers[r[7]]
         out.append(item)
+    return out
+
+
+def _dedupe_key(content: str) -> str:
+    """Chunk body without the title header, whitespace-insensitive."""
+    body = content.split("\n\n", 1)[1] if "\n\n" in content else content
+    return re.sub(r"\s+", "", body)
+
+
+def _repealers(conn, doc_ids: set) -> dict[int, list[dict]]:
+    if not doc_ids:
+        return {}
+    rows = conn.execute(
+        """SELECT r.to_doc, r.relation, a.id, a.title_ne FROM legal_relation r
+           JOIN legal_document a ON a.id = r.from_doc
+           WHERE r.to_doc = ANY(%s) AND r.relation IN ('replaces', 'repeals')""", (list(doc_ids),)).fetchall()
+    out: dict[int, list[dict]] = {}
+    for to_doc, rel, aid, title in rows:
+        out.setdefault(to_doc, []).append({"relation": rel, "law_id": aid, "title": title})
     return out
 
 
@@ -128,7 +164,7 @@ def latest(days: int = 1, limit: int = 50) -> list[dict]:
 def rules(topic: str | None = None, keyword: str | None = None, limit: int = 30,
           include_superseded: bool = False, attribute: str | None = None) -> list[dict]:
     """Structured facts (sizes, fees, deadlines ...) with verbatim quotes and citations."""
-    where, params = ["TRUE"], []
+    where, params = ["d.duplicate_of IS NULL"], []
     if topic:
         where.append("(r.topic = %s OR r.attribute = %s)")
         params += [topic, topic]
@@ -158,7 +194,8 @@ def rules(topic: str | None = None, keyword: str | None = None, limit: int = 30,
 def law(law_id: int | None = None, title: str | None = None) -> dict | None:
     with connect() as conn:
         if law_id is None and title:
-            hit = conn.execute("SELECT id FROM legal_document ORDER BY similarity(title_ne, %s) DESC LIMIT 1",
+            hit = conn.execute("SELECT id FROM legal_document WHERE duplicate_of IS NULL "
+                               "ORDER BY similarity(title_ne, %s) DESC LIMIT 1",
                                (title,)).fetchone()
             law_id = hit[0] if hit else None
         if law_id is None:

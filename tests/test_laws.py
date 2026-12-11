@@ -74,3 +74,35 @@ def test_classify_and_versions():
 def test_table_detection_and_tokens():
     assert not looks_like_table("एउटा वाक्य मात्र ।")
     assert tokens("साइनबोर्डको अधिकतम आकार कति हो?") == ["साइनबोर्डको", "अधिकतम", "आकार"]
+
+
+def test_federal_issuer_for_unprefixed_old_acts():
+    from kmc_rag.laws import classify
+    assert classify("स्थानीय स्वायत्त शासन ऐन, २०५५", "act")["issuer"] == "federal"
+    assert classify("स्थानीय सरकार सञ्चालन ऐन, २०७४", "act")["issuer"] == "federal"
+    assert classify("कामपा आर्थिक ऐन २०७८", "act")["issuer"] == "kmc"
+    assert classify("व्यवसाय कर उपनियम, २०६९", "by-law")["issuer"] == "kmc"
+
+
+def test_repeal_clause_names():
+    from kmc_rag.laws import repealed_names
+    t = ("१३६. खारेजी र बचाउ : (१) स्थानीय स्वायत्त शासन ऐन, २०५५ खारेज गरिएको छ ।\n"
+         "(२) खाद्य ऐन, २०२३ र पशु आहार ऐन, २०३३ खारेज गरिएका छन् ।\n(३) यो ऐन बमोजिम भएको मानिनेछ ।")
+    assert repealed_names(t) == [("स्थानीय स्वायत्त शासन ऐन, २०५५", 2055), ("खाद्य ऐन, २०२३", 2023),
+                                 ("पशु आहार ऐन, २०३३", 2033)]
+
+
+def test_duplicate_text_helpers():
+    from kmc_rag.laws import norm_title, text_hash, unique_texts
+    a = "अनुसूची-९\nविज्ञापन करको दररेट " * 20
+    assert unique_texts([a, a.replace("\n", "  "), "अर्को"]) == [a, "अर्को"]
+    assert text_hash(a) == text_hash(a.replace(" ", "\n"))
+    assert norm_title("छात्राबास (होस्टल) संचालन सम्बन्धि मापदण्ड, २०८०") == \
+        norm_title("छात्रावास (होस्टल) संचालन सम्बन्धि मापदण्ड २०८०")
+
+
+def test_search_dedupe_key_ignores_title_header():
+    from kmc_rag.search import _dedupe_key
+    body = "अनुसूची-१\n\n(१४) छात्रावासको साइनबोर्ड ..."
+    assert _dedupe_key("मापदण्ड, २०८० | kmc criteria 2080\n" + body.split("\n\n")[0] + "\n\n x  y") == \
+        _dedupe_key("अर्को शीर्षक\nअनुसूची-१\n\nx y")

@@ -5,7 +5,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Optional
-from urllib.parse import urljoin
+from urllib.parse import unquote, urljoin
 
 from selectolax.lexbor import LexborHTMLParser as HTMLParser
 
@@ -106,7 +106,13 @@ def parse_detail(html: str) -> NoticeDetail:
     # ("uploads/law/2020/05/व्यवसाय कर उपनियम.pdf"); encode them so they're fetchable.
     found = [(m.start(), m.group(1)) for m in ATTR_FILE_RE.finditer(html)]
     found += [(m.start(), m.group(0)) for m in FILE_RE.finditer(html)]
-    files = list(dict.fromkeys(u.strip().replace(" ", "%20") for _, u in sorted(found)))
+    files, seen = [], set()
+    for _, u in sorted(found):
+        u = u.strip().replace(" ", "%20")
+        key = unquote(u)  # same file written percent-encoded in one place and raw in another
+        if key not in seen:
+            seen.add(key)
+            files.append(u)
     return NoticeDetail(title_ne=meta("og:title"), published_at=published, files=files)
 
 

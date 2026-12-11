@@ -108,7 +108,7 @@ def run_laws() -> int:
         docs = conn.execute(
             """SELECT d.id, d.url, d.title_ne, d.year_bs, d.issuer, d.doc_type, d.published_at
                FROM legal_document d
-               WHERE d.parsed_at IS NOT NULL
+               WHERE d.parsed_at IS NOT NULL AND d.duplicate_of IS NULL
                  AND NOT EXISTS (SELECT 1 FROM chunks c WHERE c.legal_doc_id = d.id)
                ORDER BY d.id"""
         ).fetchall()

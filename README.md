@@ -175,6 +175,15 @@ each item is an ordinary KMC notice page with a PDF. The Nitro worker then handl
 **Precedence.** Retrieval excludes `superseded` and `repealed` text by default. Pass `--include-superseded` to see what changed.
 - **Automatic:** among laws with the same issuer, type and base title, the newer year `replaces` the older one, and
   the older one's provisions get `effective_to`. A title like "<X> लाई संशोधन गर्न बनेको ऐन" `amends` X, and X becomes `amended`.
+- **Repeals:** a law's repeal section ("खारेजी": "... ऐन, २०५५ खारेज गरिएको छ") marks the named older law `repealed`.
+  A short curated list (`KNOWN_REPEALS` in `laws.py`) covers federal repeals the KMC library does not show, such as
+  स्थानीय स्वायत्त शासन ऐन, २०५५ (repealed by स्थानीय सरकार सञ्चालन ऐन, २०७४) and खाद्य ऐन, २०२३ (repealed by खाद्य
+  स्वच्छता तथा गुणस्तर ऐन, २०८१). Unprefixed acts from before 2074 are classified as federal (rank 20), not KMC.
+  With `--include-superseded`, old text ranks at half its score and carries a REPEALED/SUPERSEDED warning plus `replaced_by`.
+- **Duplicates:** when KMC publishes the same law twice (two pages, or the same PDF under two URLs), only one copy is
+  kept. The other gets status `duplicate` and loses its provisions and chunks. Search also drops repeated text.
+- **Existing data:** `kmc-rag law refresh` re-classifies, removes duplicates and re-links versions and repeals. It does no
+  OCR or embedding, so it is safe to run on the server.
 - **Manual decisions always win:**
   ```bash
   kmc-rag law list
