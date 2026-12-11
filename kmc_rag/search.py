@@ -1,29 +1,110 @@
+"""Retrieval: hybrid (keyword + vector) search over notices and law provisions,
+plus fact lookups straight from the relational law tables."""
 from __future__ import annotations
 
+import re
 from datetime import datetime, timedelta, timezone
 
 from .db import connect
-from .embed import encode
+from .query_embed import encode_query
+
+RRF_K = 60
+CANDIDATES = 50
+TOKEN_SPLIT = re.compile(r"[\s,.;:!?।|()\[\]{}\"'“”‘’/\\\-–—]+")
+STOP = {"के", "को", "का", "की", "मा", "र", "छ", "हो", "कति", "कसरी", "the", "a", "of", "in", "for", "is", "what", "how"}
+DISCLAIMER = ("General information from published KMC/federal texts, not legal advice. "
+              "Check with the ward office, KMC or a lawyer before acting.")
 
 
-def search(query: str, k: int = 8, since_days: int | None = None) -> list[dict]:
-    qv = encode([query])[0]
-    sql = """SELECT c.content, c.source_url, c.published_at, n.title_ne, n.office,
-                    1 - (c.embedding <=> %s) AS score
-             FROM chunks c JOIN notices n ON n.id = c.notice_id"""
-    params: list = [qv]
+def tokens(q: str) -> list[str]:
+    return [t for t in TOKEN_SPLIT.split(q.lower()) if t and t not in STOP][:20]
+
+
+def _filters(scope: str, since_days: int | None, include_superseded: bool) -> tuple[str, list]:
+    where, params = ["TRUE"], []
+    if scope == "notices":
+        where.append("c.provision_id IS NULL")
+    elif scope == "laws":
+        where.append("c.provision_id IS NOT NULL")
     if since_days:
-        sql += " WHERE c.published_at >= %s"
+        where.append("c.published_at >= %s")
         params.append(datetime.now(timezone.utc) - timedelta(days=since_days))
-    sql += " ORDER BY c.embedding <=> %s LIMIT %s"
-    params += [qv, k]
+    if not include_superseded:
+        where.append("""(c.provision_id IS NULL OR (p.effective_to IS NULL
+                         AND d.status NOT IN ('superseded', 'repealed')))""")
+    return " AND ".join(where), params
+
+
+def search(query: str, k: int = 8, since_days: int | None = None, scope: str = "all",
+           include_superseded: bool = False) -> list[dict]:
+    """Reciprocal-rank fusion of a vector ranking and a keyword ranking.
+
+    Keyword side: Postgres full-text ('simple' config keeps Devanagari words
+    whole) OR-ed over the query words, with a strong bonus for the exact
+    phrase, so exact matches no longer sink below loosely similar text.
+    If no query vector is available (model not loaded) it is keyword-only.
+    """
+    where, params = _filters(scope, since_days, include_superseded)
+    base = """FROM chunks c
+              LEFT JOIN legal_provision p ON p.id = c.provision_id
+              LEFT JOIN legal_document d ON d.id = c.legal_doc_id"""
+    ranks: dict[int, float] = {}
+    qv = encode_query(query)
     with connect() as conn:
-        rows = conn.execute(sql, params).fetchall()
-    return [
-        {"title": t, "office": o, "published_at": p.isoformat() if p else None,
-         "url": u, "score": round(float(s), 4), "text": c}
-        for c, u, p, t, o, s in rows
-    ]
+        if qv is not None:
+            conn.execute("SET LOCAL hnsw.ef_search = 100")
+            vec = conn.execute(f"SELECT c.id {base} WHERE {where} ORDER BY c.embedding <=> %s LIMIT %s",
+                               [*params, qv, CANDIDATES]).fetchall()
+            for r, (cid,) in enumerate(vec):
+                ranks[cid] = ranks.get(cid, 0) + 1 / (RRF_K + r + 1)
+        toks = tokens(query)
+        phrase = query.strip()
+        if toks or phrase:
+            lex = conn.execute(
+                f"""WITH q AS (SELECT to_tsquery('simple', coalesce(
+                        (SELECT string_agg(quote_literal(t), ' | ') FROM unnest(%s::text[]) t), '')) AS tsq)
+                    SELECT c.id,
+                           (CASE WHEN position(lower(%s) in lower(c.content)) > 0 THEN 10 ELSE 0 END)
+                           + ts_rank_cd(c.content_tsv, q.tsq) * 10 AS score
+                    {base}, q
+                    WHERE {where} AND (c.content_tsv @@ q.tsq OR c.content ILIKE %s)
+                    ORDER BY score DESC LIMIT %s""",
+                [toks, phrase, *params, f"%{phrase}%", CANDIDATES]).fetchall()
+            for r, (cid, _) in enumerate(lex):
+                ranks[cid] = ranks.get(cid, 0) + 1 / (RRF_K + r + 1)
+        top = sorted(ranks.items(), key=lambda x: -x[1])[:k]
+        if not top:
+            return []
+        rows = conn.execute(
+            """SELECT c.id, c.content, c.source_url, c.published_at, c.provision_id,
+                      n.title_ne, n.office,
+                      d.id, d.title_ne, d.doc_type, d.issuer, d.level_rank, d.year_bs, d.status, d.status_note,
+                      d.status_checked_at, p.path_ne, p.heading, p.extract_method, p.effective_to
+               FROM chunks c
+               LEFT JOIN notices n ON n.id = c.notice_id
+               LEFT JOIN legal_provision p ON p.id = c.provision_id
+               LEFT JOIN legal_document d ON d.id = c.legal_doc_id
+               WHERE c.id = ANY(%s)""", ([cid for cid, _ in top],)).fetchall()
+    by_id = {r[0]: r for r in rows}
+    out = []
+    for cid, score in top:
+        r = by_id[cid]
+        item = {"score": round(score, 4), "url": r[2], "published_at": r[3].isoformat() if r[3] else None,
+                "text": r[1], "retrieval": "hybrid" if qv is not None else "keyword-only"}
+        if r[4] is None:
+            item.update(kind="notice", title=r[5], office=r[6])
+        else:
+            warn = []
+            if r[13] in ("amended", "unknown", "superseded", "repealed"):
+                warn.append(f"status: {r[13]}" + (f" ({r[14]})" if r[14] else ""))
+            if r[18] and "ocr" in r[18]:
+                warn.append("text comes from OCR of a scan; check the original")
+            item.update(kind="law", law_id=r[7], title=r[8], doc_type=r[9], issuer=r[10], level_rank=r[11],
+                        year_bs=r[12], status=r[13], status_checked_at=r[15].isoformat() if r[15] else None,
+                        provision=" ".join(x for x in (r[16], r[17]) if x), warnings=warn,
+                        citation=f"{r[8]}, {r[16] or ''}".strip(", "))
+        out.append(item)
+    return out
 
 
 def latest(days: int = 1, limit: int = 50) -> list[dict]:
@@ -33,6 +114,7 @@ def latest(days: int = 1, limit: int = 50) -> list[dict]:
             """SELECT n.title_ne, n.office, n.date_bs, n.published_at, n.url,
                       (SELECT string_agg(a.text, E'\\n\\n') FROM attachments a WHERE a.notice_id = n.id)
                FROM notices n WHERE n.published_at >= %s
+                 AND NOT EXISTS (SELECT 1 FROM legal_document d WHERE d.notice_id = n.id)
                ORDER BY n.published_at DESC LIMIT %s""",
             (since, limit),
         ).fetchall()
@@ -41,3 +123,63 @@ def latest(days: int = 1, limit: int = 50) -> list[dict]:
          "url": u, "text": (x or "")[:2000]}
         for t, o, d, p, u, x in rows
     ]
+
+
+def rules(topic: str | None = None, keyword: str | None = None, limit: int = 30,
+          include_superseded: bool = False, attribute: str | None = None) -> list[dict]:
+    """Structured facts (sizes, fees, deadlines ...) with verbatim quotes and citations."""
+    where, params = ["TRUE"], []
+    if topic:
+        where.append("(r.topic = %s OR r.attribute = %s)")
+        params += [topic, topic]
+    if attribute:
+        where.append("r.attribute = %s")
+        params.append(attribute)
+    if keyword:
+        where.append("(r.quote ILIKE %s OR d.title_ne ILIKE %s)")
+        params += [f"%{keyword}%", f"%{keyword}%"]
+    if not include_superseded:
+        where.append("p.effective_to IS NULL AND d.status NOT IN ('superseded', 'repealed')")
+    with connect() as conn:
+        rows = conn.execute(
+            f"""SELECT r.topic, r.attribute, r.value_text, r.unit, r.quote, r.verified, r.source,
+                       d.id, d.title_ne, d.status, d.level_rank, d.url, p.path_ne, p.heading
+                FROM legal_rule r JOIN legal_provision p ON p.id = r.provision_id
+                JOIN legal_document d ON d.id = r.doc_id
+                WHERE {' AND '.join(where)}
+                ORDER BY r.verified DESC, d.level_rank, d.year_bs DESC NULLS LAST LIMIT %s""",
+            [*params, limit]).fetchall()
+    return [{"topic": t, "attribute": at, "value": v, "unit": u, "quote": q, "verified": ver, "source": src,
+             "law_id": did, "law": title, "status": st, "level_rank": rank, "url": url,
+             "citation": f"{title}, {path or ''} {head or ''}".strip(", ")}
+            for t, at, v, u, q, ver, src, did, title, st, rank, url, path, head in rows]
+
+
+def law(law_id: int | None = None, title: str | None = None) -> dict | None:
+    with connect() as conn:
+        if law_id is None and title:
+            hit = conn.execute("SELECT id FROM legal_document ORDER BY similarity(title_ne, %s) DESC LIMIT 1",
+                               (title,)).fetchone()
+            law_id = hit[0] if hit else None
+        if law_id is None:
+            return None
+        d = conn.execute(
+            """SELECT id, title_ne, doc_type, issuer, level_rank, year_bs, status, status_note, status_source,
+                      status_checked_at, url, published_at FROM legal_document WHERE id = %s""", (law_id,)).fetchone()
+        if not d:
+            return None
+        rels = conn.execute(
+            """SELECT r.relation, r.source, r.note, a.id, a.title_ne, b.id, b.title_ne
+               FROM legal_relation r JOIN legal_document a ON a.id = r.from_doc
+               LEFT JOIN legal_document b ON b.id = r.to_doc
+               WHERE r.from_doc = %s OR r.to_doc = %s""", (law_id, law_id)).fetchall()
+        provs = conn.execute(
+            """SELECT path_ne, heading, kind FROM legal_provision WHERE doc_id = %s AND parent_id IS NULL
+               ORDER BY ord""", (law_id,)).fetchall()
+    keys = ["id", "title", "doc_type", "issuer", "level_rank", "year_bs", "status", "status_note",
+            "status_source", "status_checked_at", "url", "published_at"]
+    out = {k: (v.isoformat() if hasattr(v, "isoformat") else v) for k, v in zip(keys, d)}
+    out["relations"] = [{"relation": r, "source": s, "note": n, "from": {"id": a, "title": at},
+                         "to": {"id": b, "title": bt}} for r, s, n, a, at, b, bt in rels]
+    out["contents"] = [" ".join(x for x in (p, h) if x) for p, h, k in provs]
+    return out

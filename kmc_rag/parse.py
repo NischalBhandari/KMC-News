@@ -12,7 +12,14 @@ from selectolax.lexbor import LexborHTMLParser as HTMLParser
 BASE = "https://kathmandu.gov.np"
 NPT = timezone(timedelta(hours=5, minutes=45))  # Nepal time; the site emits naive timestamps
 FILE_RE = re.compile(
-    r"https://files\.kathmandu\.gov\.np/uploads/medias/[^\"'\s\\<>)]+?\.(?:pdf|jpe?g|png|webp|docx?)",
+    r"https://files\.kathmandu\.gov\.np/uploads/(?:medias|law)/[^\"'\s\\<>)]+?\.(?:pdf|jpe?g|png|webp|docx?)",
+    re.IGNORECASE,
+)
+
+
+ATTR_FILE_RE = re.compile(
+    r"(?:href|src)=\"(https://files\.kathmandu\.gov\.np/uploads/(?:medias|law)/[^\"<>]+?\."
+    r"(?:pdf|jpe?g|png|webp|docx?))\"",
     re.IGNORECASE,
 )
 
@@ -95,7 +102,11 @@ def parse_detail(html: str) -> NoticeDetail:
         except ValueError:
             published = None
     # Attachment URLs appear in <link rel=preload>, <img>, <a> and in the RSC payload.
-    files = list(dict.fromkeys(m.group(0) for m in FILE_RE.finditer(html)))
+    # Attribute values may contain raw spaces in older law file names
+    # ("uploads/law/2020/05/व्यवसाय कर उपनियम.pdf"); encode them so they're fetchable.
+    found = [(m.start(), m.group(1)) for m in ATTR_FILE_RE.finditer(html)]
+    found += [(m.start(), m.group(0)) for m in FILE_RE.finditer(html)]
+    files = list(dict.fromkeys(u.strip().replace(" ", "%20") for _, u in sorted(found)))
     return NoticeDetail(title_ne=meta("og:title"), published_at=published, files=files)
 
 

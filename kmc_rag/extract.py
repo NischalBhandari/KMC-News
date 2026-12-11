@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import re
+from functools import lru_cache
 from pathlib import Path
 
 import pymupdf as fitz
@@ -173,12 +174,92 @@ def clean_ocr(text: str) -> str:
 
 
 # ---------------------------------------------------------------- file types
+# ---------------------------------------------------------------- legacy Nepali fonts
+# PDF font name (subset prefix stripped, lowercased) -> npttf2utf map name
+LEGACY_FONTS = {
+    "preeti": "Preeti", "kantipur": "Kantipur", "sagarmatha": "Sagarmatha",
+    "pcs nepali": "PCS NEPALI", "pcsnepali": "PCS NEPALI", "himali": "FONTASY_HIMALI_TT",
+}
+
+
+def legacy_font(fontname: str) -> str | None:
+    name = fontname.split("+", 1)[-1].lower().replace("-", " ").replace("_", " ")
+    for key, mapping in LEGACY_FONTS.items():
+        if key in name:
+            return mapping
+    return None
+
+
+@lru_cache(maxsize=1)
+def _font_mapper():
+    import os
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # npttf2utf has harmless escape-sequence warnings
+        import npttf2utf
+        from npttf2utf import FontMapper
+    return FontMapper(os.path.join(os.path.dirname(npttf2utf.__file__), "map.json"))
+
+
+def legacy_to_unicode(text: str, font: str = "Preeti") -> str:
+    """Convert Preeti/Kantipur/... encoded text to Unicode Devanagari (npttf2utf, GPL-3.0)."""
+    return _font_mapper().map_to_unicode(text, from_font=font)
+
+
+def pdf_text(doc) -> tuple[str, str]:
+    """Text layer of a PDF, converting legacy-font spans span by span.
+
+    Mixed documents (Preeti body, Kalimati/Unicode headings) are common in
+    Nepali law PDFs, so only the spans set in a legacy font are converted.
+    Returns (text, method) with method "pdf-preeti" if anything was converted.
+    """
+    lines, converted = [], False
+    for page in doc:
+        for block in page.get_text("dict")["blocks"]:
+            for line in block.get("lines", []):
+                parts = []
+                for span in line["spans"]:
+                    t = span["text"]
+                    font = legacy_font(span.get("font", ""))
+                    if font and t.strip():
+                        t = legacy_to_unicode(t, font)
+                        converted = True
+                    parts.append(t)
+                lines.append("".join(parts))
+            lines.append("")
+    # Fonts embedded under generic names: fall back to a per-line heuristic
+    if not converted:
+        for i, line in enumerate(lines):
+            if line_looks_preeti(line):
+                lines[i] = legacy_to_unicode(line)
+                converted = True
+    text = "\n".join(lines).strip()
+    return text, ("pdf-preeti" if converted else "pdf-text")
+
+
+PREETI_MARKS = re.compile(r"[{}\]\\|;@#)(*&^%$!+=/\[`~]")
+
+
+def line_looks_preeti(line: str) -> bool:
+    """A line of Preeti-encoded Nepali: no Devanagari, Latin 'words' full of
+    symbols that Preeti uses for vowel signs and digits (}, ], /, @, ) ...)."""
+    if DEVANAGARI.search(line):
+        return False
+    words = [w for w in line.split() if any(c.isalpha() for c in w)]
+    if len(words) < 2:
+        return False
+    odd = sum(1 for w in words if PREETI_MARKS.search(w) or re.search(r"[a-z][A-Z]|[a-z]f[a-z]", w))
+    return odd / len(words) >= 0.5
+
+
+# ---------------------------------------------------------------- file types
 def extract_pdf(path: Path, ocr=None) -> tuple[str, str, float | None]:
     ocr = ocr or ocr_image
     with fitz.open(path) as doc:
-        text = "\n".join(page.get_text() for page in doc).strip()
+        text, method = pdf_text(doc)
         if len(text) > 100 and not is_broken_text(text):
-            return clean_text(text), "pdf-text", None
+            return clean_text(text), method, None
         if text:
             log.info("%s: text layer looks broken, OCR'ing pages instead", path.name)
         parts, confs = [], []

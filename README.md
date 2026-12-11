@@ -39,7 +39,7 @@ only fetches pages it hasn't seen. The first run backfills about 3,500 notices (
    ```powershell
    py -3.11 -m venv .venv
    .\.venv\Scripts\Activate.ps1
-   pip install -e .[dev]
+   pip install -e .[dev,embed]
    copy .env.example .env          # check TESSERACT_CMD
    docker compose up -d            # Postgres 17 + pgvector on localhost:5433
    kmc-rag init-db
@@ -53,7 +53,7 @@ only fetches pages it hasn't seen. The first run backfills about 3,500 notices (
 ```bash
 sudo apt install -y tesseract-ocr tesseract-ocr-nep python3-venv
 python3 -m venv .venv && . .venv/bin/activate
-pip install -e .[dev]
+pip install -e .[dev,server]
 cp .env.example .env                       # TESSERACT_CMD empty, OCR_LANGS=nep
 bash scripts/install_tessdata_best.sh     # better Nepali model into ./tessdata
 docker compose up -d && kmc-rag init-db
@@ -94,7 +94,7 @@ While the server is unreachable the worker backs off (30 s up to 30 min) and kee
 
 **Server**
 ```bash
-git pull && . .venv/bin/activate && pip install -e .[dev] && kmc-rag init-db   # adds the new columns
+git pull && . .venv/bin/activate && pip install -e .[dev,server] && kmc-rag init-db   # adds the new columns
 # let the Nitro connect (LAN only), and change the default DB password first
 sudo ufw allow from 192.168.0.0/24 to any port 5433 proto tcp
 # crontab -e:  0 7 * * *  cd /var/www/KMC-News && .venv/bin/kmc-rag run --scrape-only >> data/logs/cron.log 2>&1
@@ -108,7 +108,7 @@ OCR_ENGINE=surya
 EMBED_DEVICE=cpu            # leave the GPU to Surya's vLLM (or lower VLLM_GPU_MEMORY_UTILIZATION)
 ```
 ```powershell
-pip install -e .[dev,surya]
+pip install -e .[dev,embed,surya]
 kmc-rag worker --once                 # drain the queue and exit
 kmc-rag worker --redo-below-conf 70   # re-OCR weak Tesseract results with Surya
 ```
@@ -152,6 +152,84 @@ kmc-rag eval run --engine surya --show
 This prints CER (character error rate, length-weighted; whitespace is ignored) and date recall. Dates like
 `२०८३/०८/२०` are counted as found only if the engine got all their digits right. Results are saved to `eval/results/*.csv`.
 The ground-truth `.gt.txt` and `.json` files are committed. Images are not committed and are re-downloaded when needed.
+
+## Kathmandu business-law knowledge base
+
+"Postgres for facts, vectors for knowledge". All of it lives in the server's Postgres (192.168.0.51).
+
+| Table | Holds |
+|---|---|
+| `legal_document` | One row per law, bylaw, directive or standard: type, issuer (federal, province or KMC), hierarchy `level_rank`, BS year, **status** (`in_force`, `amended`, `superseded`, `repealed` or `unknown`) and how the status was decided |
+| `legal_relation` | Links between laws: amends, replaces, repeals, implements. Each link is `auto` or `manual` |
+| `legal_provision` | The citable units: preamble, chapter (परिच्छेद), section (दफा) and sub-section (उपदफा), and schedule (अनुसूची). Each has `effective_to` and `superseded_by` |
+| `legal_rule` | Numbers found in provisions, such as `३ फिट`, `रु. ५,०००` or `आषाढ मसान्तभित्र`. Each has a topic (signboard, building ...), an attribute (height, fee, fine ...) and the **verbatim sentence** it came from |
+| `chunks` | Vectors (bge-m3), one per section, or per sub-section when a section is long. Each links to its provision and law |
+
+**Pipeline.** The server runs `kmc-rag law scrape` weekly. It walks the 10 KMC law-library categories (about 270 items);
+each item is an ordinary KMC notice page with a PDF. The Nitro worker then handles the rest:
+- **Extract:** PDFs set in Preeti or Kantipur are converted to Unicode span by span (npttf2utf). Mixed files only convert
+  the legacy-font parts. Only image-only scans are OCR'd.
+- **Parse:** `law parse` splits each law into provisions, pulls out numeric rules and links versions.
+- **Embed:** the provisions are embedded with bge-m3.
+
+**Precedence.** Retrieval excludes `superseded` and `repealed` text by default. Pass `--include-superseded` to see what changed.
+- **Automatic:** among laws with the same issuer, type and base title, the newer year `replaces` the older one, and
+  the older one's provisions get `effective_to`. A title like "<X> लाई संशोधन गर्न बनेको ऐन" `amends` X, and X becomes `amended`.
+- **Manual decisions always win:**
+  ```bash
+  kmc-rag law list
+  kmc-rag law relate 41 replaces 17 --note "Food Hygiene and Quality Act 2081 replaced Food Act 2023"
+  kmc-rag law status 17 repealed --note "checked on lawcommission.gov.np 2026-12-11"
+  kmc-rag law rules --topic signboard
+  ```
+
+**Hybrid search.** Results are fused (reciprocal rank fusion) from two rankings:
+- **Vector:** bge-m3 similarity.
+- **Keyword:** Postgres full-text with the `simple` config, which keeps Devanagari words whole, plus a large bonus for the
+  exact phrase. This means an exact match no longer drops to 4th or 5th place.
+
+```bash
+kmc-rag search "साइनबोर्डको उचाइ" --scope laws
+```
+
+### Questions on the server (query embeddings)
+
+Documents are embedded once on the Nitro. Every **question** has to be embedded with the same model when it's asked.
+The Nitro isn't always on, so the server does this with the **int8 ONNX export of bge-m3** (`Xenova/bge-m3`,
+`onnx/model_int8.onnx`, ~570 MB). It runs on onnxruntime with no PyTorch, so it fits the 4 GB Celeron. The
+vectors land in the same space as the stored fp32 bge-m3 vectors. Int8 changes them very slightly, and
+`query-model check` measures how much.
+
+- The model is first loaded in a child process. If it can't run on this CPU, search falls back to keyword-only, and the
+  MCP service stays up instead of crashing.
+- `QUERY_EMBEDDER=off` gives keyword-only search on purpose.
+
+```bash
+# server
+pip install -e .[dev,server]
+kmc-rag query-model download
+kmc-rag query-model bench         # load time, seconds per question, peak RAM
+# Nitro (has both models)
+kmc-rag query-model download
+kmc-rag query-model check         # cosine of int8 vs fp32 vectors: expect about 0.98 or higher
+```
+
+### Always-on MCP server (on 192.168.0.51)
+
+```bash
+bash deploy/install_server.sh     # systemd kmc-mcp.service on :8765, plus cron: notices daily 07:00, laws Sunday 06:00
+journalctl -u kmc-mcp -f
+```
+Tools: `ask_business_rule`, `search_kmc`, `list_rules`, `get_law` and `latest_kmc_notices`. The server's instructions tell
+the model to cite law and section, quote numbers verbatim, show the law's status and any OCR warning, and end with
+"not legal advice".
+
+The endpoint is `http://192.168.0.51:8765/mcp`, open on the LAN only (ufw), with no login. To connect Claude Desktop on the
+Nitro, use the `mcp-remote` bridge (needs Node.js):
+```json
+{ "mcpServers": { "kmc-knowledge": {
+    "command": "npx", "args": ["-y", "mcp-remote", "http://192.168.0.51:8765/mcp", "--allow-http"] } } }
+```
 
 ## Usage
 

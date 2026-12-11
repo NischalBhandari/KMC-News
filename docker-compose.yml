@@ -11,6 +11,9 @@ services:
     volumes:
       - kmc_rag_pg:/var/lib/postgresql/data
       - ./schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    # sized for a 4 GB server that also runs the MCP service
+    command: ["postgres", "-c", "shared_buffers=256MB", "-c", "effective_cache_size=1GB",
+              "-c", "maintenance_work_mem=256MB", "-c", "work_mem=8MB"]
     restart: unless-stopped
 volumes:
   kmc_rag_pg:

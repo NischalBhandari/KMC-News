@@ -33,6 +33,8 @@ def test_detail_files_and_date():
         "https://files.kathmandu.gov.np/uploads/medias/2026/12/bd772fe4ef0c4fe090455fa4e2a5d479.jpg",
         "https://files.kathmandu.gov.np/uploads/medias/2026/12/3cf0c9134fdd440692decffbd03c9be9.jpg",
         "https://files.kathmandu.gov.np/uploads/medias/2024/11/0a1b2c3d4e5f.pdf",
+        "https://files.kathmandu.gov.np/uploads/law/2020/05/व्यवसाय%20कर%20उपनियम.pdf",
+        "https://files.kathmandu.gov.np/uploads/law/2021/02/%E0%A4%AA%E0%A4%B0.pdf",
         "https://files.kathmandu.gov.np/uploads/medias/2026/12/d55bf11d1e024c088679411c12e3b085.jpg",
     ]
 

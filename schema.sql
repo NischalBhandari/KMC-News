@@ -53,3 +53,97 @@ ALTER TABLE attachments ADD COLUMN IF NOT EXISTS ocr_engine TEXT;
 ALTER TABLE attachments ADD COLUMN IF NOT EXISTS claimed_by TEXT;
 ALTER TABLE attachments ADD COLUMN IF NOT EXISTS claimed_at TIMESTAMPTZ;
 CREATE INDEX IF NOT EXISTS attachments_pending ON attachments (id) WHERE extracted_at IS NULL;
+
+-- ===================================================================== v0.4
+-- Law knowledge base: "Postgres for facts, vectors for knowledge".
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
+
+-- One row per law / bylaw / directive as published. Most KMC law-library items
+-- are also KMC "notice" pages, so the notice row (and its attachments) is reused.
+CREATE TABLE IF NOT EXISTS legal_document (
+    id                BIGSERIAL PRIMARY KEY,
+    notice_id         BIGINT UNIQUE REFERENCES notices(id) ON DELETE SET NULL,
+    source            TEXT NOT NULL DEFAULT 'kmc-law',
+    category          TEXT,            -- KMC library category (act, by-law, directives ...)
+    url               TEXT NOT NULL UNIQUE,
+    title_ne          TEXT NOT NULL,
+    title_en          TEXT,
+    base_title        TEXT,            -- title without years/amendment words, for matching versions
+    doc_type          TEXT NOT NULL,   -- act, rule, regulation, bylaw, directive, procedure, criteria, policy, ordinance, budget, other
+    is_amendment      BOOLEAN NOT NULL DEFAULT false,
+    issuer            TEXT NOT NULL,   -- federal, province, kmc
+    level_rank        INT NOT NULL,    -- lower = higher in the hierarchy (constitution 10 ... notice 90)
+    year_bs           INT,
+    date_bs           TEXT,            -- listing date as shown on the site
+    published_at      TIMESTAMPTZ,
+    status            TEXT NOT NULL DEFAULT 'unknown',  -- in_force, amended, superseded, repealed, unknown
+    status_source     TEXT,            -- auto | manual
+    status_note       TEXT,
+    status_checked_at TIMESTAMPTZ,
+    parsed_at         TIMESTAMPTZ,
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS legal_document_base ON legal_document (base_title, issuer, doc_type);
+CREATE INDEX IF NOT EXISTS legal_document_title_trgm ON legal_document USING gin (title_ne gin_trgm_ops);
+
+-- Amendment / replacement graph. A KMC notice can "enforce" a directive.
+CREATE TABLE IF NOT EXISTS legal_relation (
+    id             BIGSERIAL PRIMARY KEY,
+    from_doc       BIGINT NOT NULL REFERENCES legal_document(id) ON DELETE CASCADE,
+    to_doc         BIGINT REFERENCES legal_document(id) ON DELETE CASCADE,
+    to_notice      BIGINT REFERENCES notices(id) ON DELETE CASCADE,
+    relation       TEXT NOT NULL,  -- amends, repeals, replaces, implements, enforced_by
+    effective_date DATE,
+    source         TEXT NOT NULL DEFAULT 'manual',  -- auto | manual
+    note           TEXT,
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (from_doc, to_doc, relation)
+);
+
+-- The citable unit: chapter / section / sub-section / schedule.
+CREATE TABLE IF NOT EXISTS legal_provision (
+    id             BIGSERIAL PRIMARY KEY,
+    doc_id         BIGINT NOT NULL REFERENCES legal_document(id) ON DELETE CASCADE,
+    parent_id      BIGINT REFERENCES legal_provision(id) ON DELETE CASCADE,
+    ord            INT NOT NULL,           -- reading order within the document
+    kind           TEXT NOT NULL,          -- preamble, chapter, section, subsection, schedule
+    path_ne        TEXT,                   -- e.g. "दफा ५(२)" / "अनुसूची-१"
+    path           TEXT,                   -- e.g. "s5(2)" / "sch1"
+    heading        TEXT,
+    text_ne        TEXT NOT NULL,
+    is_table       BOOLEAN NOT NULL DEFAULT false,
+    extract_method TEXT,                   -- pdf-text, pdf-preeti, ocr ... (shown as a confidence hint)
+    effective_from DATE,
+    effective_to   DATE,                   -- set when superseded
+    superseded_by  BIGINT REFERENCES legal_provision(id) ON DELETE SET NULL,
+    UNIQUE (doc_id, ord)
+);
+CREATE INDEX IF NOT EXISTS legal_provision_doc ON legal_provision (doc_id, path);
+
+-- Structured facts pulled out of provisions (sizes, fees, deadlines ...), always with the quote.
+CREATE TABLE IF NOT EXISTS legal_rule (
+    id            BIGSERIAL PRIMARY KEY,
+    provision_id  BIGINT NOT NULL REFERENCES legal_provision(id) ON DELETE CASCADE,
+    doc_id        BIGINT NOT NULL REFERENCES legal_document(id) ON DELETE CASCADE,
+    topic         TEXT NOT NULL,          -- subject: signboard, advertising, footpath, building, food, pharmacy, rent, business
+    attribute     TEXT,                   -- what the number measures: height, area, distance, fine, renewal, fee, tax, deadline ...
+    value_text    TEXT NOT NULL,          -- exactly as written, e.g. "३ फिट"
+    value_num     NUMERIC,
+    unit          TEXT,
+    quote         TEXT NOT NULL,          -- sentence the value comes from (verbatim)
+    source        TEXT NOT NULL DEFAULT 'regex',   -- regex | manual
+    verified      BOOLEAN NOT NULL DEFAULT false,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS legal_rule_topic ON legal_rule (topic);
+
+-- Chunks now hold notices and law provisions; plus keyword search for hybrid retrieval.
+ALTER TABLE chunks ALTER COLUMN notice_id DROP NOT NULL;
+ALTER TABLE chunks ADD COLUMN IF NOT EXISTS provision_id BIGINT REFERENCES legal_provision(id) ON DELETE CASCADE;
+ALTER TABLE chunks ADD COLUMN IF NOT EXISTS legal_doc_id BIGINT REFERENCES legal_document(id) ON DELETE CASCADE;
+ALTER TABLE chunks ADD COLUMN IF NOT EXISTS content_tsv tsvector
+    GENERATED ALWAYS AS (to_tsvector('simple', content)) STORED;
+CREATE INDEX IF NOT EXISTS chunks_tsv ON chunks USING gin (content_tsv);
+CREATE INDEX IF NOT EXISTS chunks_trgm ON chunks USING gin (content gin_trgm_ops);
+CREATE UNIQUE INDEX IF NOT EXISTS chunks_provision_uniq ON chunks (provision_id, chunk_index) WHERE provision_id IS NOT NULL;
+ALTER TABLE legal_rule ADD COLUMN IF NOT EXISTS attribute TEXT;

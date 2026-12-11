@@ -78,6 +78,9 @@ def run_worker(engine: str | None = None, batch: int = 8, poll: int = 300, once:
                         stats["extracted"] += 1
             if embed:
                 stats["embedded"] += embedder.run()
+                from . import laws
+                laws.parse_documents()          # cheap: split laws into provisions + rules
+                stats["laws_embedded"] = stats.get("laws_embedded", 0) + embedder.run_laws()
             if rows:
                 continue  # keep draining the queue
             if once:

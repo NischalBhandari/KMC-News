@@ -60,7 +60,69 @@ class PoliteClient:
         raise RuntimeError(f"giving up on {url}")
 
 
-def scrape(max_pages: int | None = None, full: bool = False) -> dict:
+def upsert_stubs(conn, stubs) -> int:
+    new = 0
+    for s in stubs:
+        row = conn.execute(
+            """INSERT INTO notices (slug, url, title_ne, date_bs, office, office_url)
+               VALUES (%s, %s, %s, %s, %s, %s)
+               ON CONFLICT (url) DO NOTHING RETURNING id""",
+            (s.slug, s.url, s.title_ne, s.date_bs, s.office, s.office_url),
+        ).fetchone()
+        if row:
+            new += 1
+    conn.commit()
+    return new
+
+
+def fetch_details(conn, http: PoliteClient) -> int:
+    n = 0
+    pending = conn.execute("SELECT id, url FROM notices WHERE NOT detail_fetched ORDER BY id").fetchall()
+    for notice_id, url in pending:
+        try:
+            d = parse_detail(http.get(url).text)
+        except Exception as e:  # keep going; it will be retried next run
+            log.error("detail %s: %s", url, e)
+            continue
+        conn.execute(
+            """UPDATE notices SET published_at = %s,
+                   title_ne = COALESCE(title_ne, %s), detail_fetched = true
+               WHERE id = %s""",
+            (d.published_at, d.title_ne, notice_id),
+        )
+        for f in d.files:
+            conn.execute(
+                "INSERT INTO attachments (notice_id, file_url) VALUES (%s, %s) ON CONFLICT DO NOTHING",
+                (notice_id, f),
+            )
+        conn.commit()
+        n += 1
+    return n
+
+
+def download_pending(conn, http: PoliteClient) -> int:
+    """Download files on this machine. The Nitro worker downloads on demand
+    instead, so the server can skip this with download=False."""
+    n = 0
+    files = conn.execute(
+        "SELECT id, file_url FROM attachments WHERE local_path IS NULL ORDER BY id"
+    ).fetchall()
+    for att_id, file_url in files:
+        try:
+            path, mime = download(http, file_url)
+        except Exception as e:
+            log.error("file %s: %s", file_url, e)
+            continue
+        conn.execute(
+            "UPDATE attachments SET local_path = %s, mime = %s WHERE id = %s",
+            (str(path), mime, att_id),
+        )
+        conn.commit()
+        n += 1
+    return n
+
+
+def scrape(max_pages: int | None = None, full: bool = False, download_files: bool = True) -> dict:
     """Walk listing pages newest-first.
 
     Incremental: keeps paging until it reaches a page where every notice is
@@ -79,17 +141,7 @@ def scrape(max_pages: int | None = None, full: bool = False) -> dict:
             if last_page is None:
                 last_page = parse_last_page(r.text)
             stats["pages"] += 1
-            new_here = 0
-            for s in stubs:
-                row = conn.execute(
-                    """INSERT INTO notices (slug, url, title_ne, date_bs, office, office_url)
-                       VALUES (%s, %s, %s, %s, %s, %s)
-                       ON CONFLICT (url) DO NOTHING RETURNING id""",
-                    (s.slug, s.url, s.title_ne, s.date_bs, s.office, s.office_url),
-                ).fetchone()
-                if row:
-                    new_here += 1
-            conn.commit()
+            new_here = upsert_stubs(conn, stubs)
             stats["new"] += new_here
             log.info("page %s/%s: %d notices, %d new", page, last_page, len(stubs), new_here)
             if not stubs or (max_pages and page >= max_pages) or (last_page and page >= last_page):
@@ -97,45 +149,9 @@ def scrape(max_pages: int | None = None, full: bool = False) -> dict:
             if not full and new_here == 0:
                 break
             page += 1
-
-        pending = conn.execute(
-            "SELECT id, url FROM notices WHERE NOT detail_fetched ORDER BY id"
-        ).fetchall()
-        for notice_id, url in pending:
-            try:
-                d = parse_detail(http.get(url).text)
-            except Exception as e:  # keep going; it will be retried next run
-                log.error("detail %s: %s", url, e)
-                continue
-            conn.execute(
-                """UPDATE notices SET published_at = %s,
-                       title_ne = COALESCE(title_ne, %s), detail_fetched = true
-                   WHERE id = %s""",
-                (d.published_at, d.title_ne, notice_id),
-            )
-            for f in d.files:
-                conn.execute(
-                    "INSERT INTO attachments (notice_id, file_url) VALUES (%s, %s) ON CONFLICT DO NOTHING",
-                    (notice_id, f),
-                )
-            conn.commit()
-            stats["details"] += 1
-
-        files = conn.execute(
-            "SELECT id, file_url FROM attachments WHERE local_path IS NULL ORDER BY id"
-        ).fetchall()
-        for att_id, file_url in files:
-            try:
-                path, mime = download(http, file_url)
-            except Exception as e:
-                log.error("file %s: %s", file_url, e)
-                continue
-            conn.execute(
-                "UPDATE attachments SET local_path = %s, mime = %s WHERE id = %s",
-                (str(path), mime, att_id),
-            )
-            conn.commit()
-            stats["files"] += 1
+        stats["details"] = fetch_details(conn, http)
+        if download_files:
+            stats["files"] = download_pending(conn, http)
     return stats
 
 

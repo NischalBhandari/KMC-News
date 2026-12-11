@@ -16,7 +16,7 @@ def main() -> None:
     ep.add_argument("--limit", type=int)
     ep.add_argument("--redo", action="store_true",
                     help="re-extract files that were already processed (their notices get re-embedded)")
-    ep.add_argument("--only-method", choices=["pdf-text", "ocr", "docx", "failed", "unsupported"],
+    ep.add_argument("--only-method", choices=["pdf-text", "pdf-preeti", "ocr", "docx", "failed", "unsupported"],
                     help="with --redo: only re-extract files previously handled this way")
     ep.add_argument("--below-conf", type=float,
                     help="with --redo: only re-extract OCR results below this confidence")
@@ -38,6 +38,32 @@ def main() -> None:
     vr.add_argument("--engine", choices=["tesseract", "surya", "db"], default="tesseract",
                     help="db = score the text already stored in the database")
     vr.add_argument("--show", action="store_true", help="print a diff for each sample")
+    lw = sub.add_parser("law", help="Kathmandu law knowledge base")
+    lsub = lw.add_subparsers(dest="law_cmd", required=True)
+    ls_ = lsub.add_parser("scrape", help="walk KMC's law library (all 10 categories)")
+    ls_.add_argument("--category", action="append", help="only these categories (repeatable)")
+    lp_ = lsub.add_parser("parse", help="split extracted laws into provisions + numeric rules, link versions")
+    lp_.add_argument("--redo", action="store_true")
+    lsub.add_parser("embed", help="embed parsed law provisions")
+    ll_ = lsub.add_parser("list", help="list laws with status")
+    ll_.add_argument("--status")
+    lst = lsub.add_parser("status", help="set a law's status by hand (wins over automatic status)")
+    lst.add_argument("law_id", type=int)
+    lst.add_argument("status", choices=["in_force", "amended", "superseded", "repealed", "unknown"])
+    lst.add_argument("--note")
+    lrl = lsub.add_parser("relate", help="record that FROM amends/replaces/repeals TO")
+    lrl.add_argument("from_id", type=int)
+    lrl.add_argument("relation", choices=["amends", "replaces", "repeals", "implements"])
+    lrl.add_argument("to_id", type=int)
+    lrl.add_argument("--note")
+    lr_ = lsub.add_parser("rules", help="show extracted numeric rules")
+    lr_.add_argument("--topic")
+    lr_.add_argument("--keyword")
+    qm = sub.add_parser("query-model", help="int8 ONNX bge-m3 for embedding questions on the server")
+    qsub = qm.add_subparsers(dest="qm_cmd", required=True)
+    qsub.add_parser("download", help="fetch Xenova/bge-m3 int8 ONNX (~570 MB) into QUERY_ONNX_DIR")
+    qsub.add_parser("bench", help="measure load time, query latency and peak RAM here")
+    qsub.add_parser("check", help="(Nitro) compare ONNX query vectors with the document model")
     mp = sub.add_parser("embed", help="chunk + embed notices into pgvector")
     mp.add_argument("--min-conf", type=float, default=0.0, help="skip OCR text below this confidence")
     rp = sub.add_parser("run", help="scrape + extract + embed (for the daily schedule)")
@@ -48,6 +74,8 @@ def main() -> None:
     qp.add_argument("query")
     qp.add_argument("-k", type=int, default=5)
     qp.add_argument("--since-days", type=int)
+    qp.add_argument("--scope", choices=["all", "notices", "laws"], default="all")
+    qp.add_argument("--include-superseded", action="store_true")
     lp = sub.add_parser("latest", help="notices from the last N days")
     lp.add_argument("--days", type=int, default=1)
     a = p.parse_args()
@@ -87,9 +115,47 @@ def main() -> None:
             evaluate.sample(n=a.n, blank=a.blank)
         else:
             evaluate.run(engine=a.engine, show=a.show)
+    elif a.cmd == "law":
+        from . import laws
+        if a.law_cmd == "scrape":
+            from .law_scraper import scrape_laws
+            print(scrape_laws(a.category))
+        elif a.law_cmd == "parse":
+            print(f"parsed {laws.parse_documents(redo=a.redo)} laws")
+        elif a.law_cmd == "embed":
+            from .embed import run_laws
+            print(f"embedded {run_laws()} laws")
+        elif a.law_cmd == "list":
+            from .db import connect
+            with connect() as conn:
+                rows = conn.execute(
+                    """SELECT id, status, issuer, doc_type, year_bs, title_ne,
+                              (SELECT count(*) FROM legal_provision p WHERE p.doc_id = d.id)
+                       FROM legal_document d WHERE %s::text IS NULL OR status = %s
+                       ORDER BY level_rank, year_bs DESC NULLS LAST""", (a.status, a.status)).fetchall()
+            for r in rows:
+                print(f"{r[0]:>5} {r[1]:<11} {r[2]:<8} {r[3]:<10} {r[4] or '':<5} {r[6]:>4} prov  {r[5][:70]}")
+        elif a.law_cmd == "status":
+            laws.set_status(a.law_id, a.status, a.note)
+            print("ok")
+        elif a.law_cmd == "relate":
+            laws.add_relation(a.from_id, a.to_id, a.relation, a.note)
+            print("ok")
+        elif a.law_cmd == "rules":
+            from .search import rules
+            print(json.dumps(rules(topic=a.topic, keyword=a.keyword), ensure_ascii=False, indent=2))
+    elif a.cmd == "query-model":
+        from . import query_embed as q
+        if a.qm_cmd == "download":
+            print(q.download_onnx())
+        elif a.qm_cmd == "bench":
+            print(json.dumps(q.bench(), indent=2))
+        else:
+            print("cosine(onnx int8, document model):", q.check_against_st())
     elif a.cmd == "search":
         from .search import search
-        print(json.dumps(search(a.query, k=a.k, since_days=a.since_days), ensure_ascii=False, indent=2))
+        print(json.dumps(search(a.query, k=a.k, since_days=a.since_days, scope=a.scope,
+                                include_superseded=a.include_superseded), ensure_ascii=False, indent=2))
     elif a.cmd == "latest":
         from .search import latest
         print(json.dumps(latest(days=a.days), ensure_ascii=False, indent=2))

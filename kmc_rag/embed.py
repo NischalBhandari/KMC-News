@@ -37,6 +37,7 @@ def run(min_conf: float = 0.0) -> int:
             """SELECT n.id, n.url, n.title_ne, n.office, n.date_bs, n.published_at
                FROM notices n
                WHERE n.detail_fetched
+                 AND NOT EXISTS (SELECT 1 FROM legal_document d WHERE d.notice_id = n.id)
                  AND NOT EXISTS (SELECT 1 FROM chunks c WHERE c.notice_id = n.id)
                  AND NOT EXISTS (SELECT 1 FROM attachments a
                                  WHERE a.notice_id = n.id AND a.extracted_at IS NULL
@@ -68,4 +69,69 @@ def run(min_conf: float = 0.0) -> int:
             conn.commit()
             n += 1
             log.info("embedded notice %s (%d chunks)", notice_id, len(rows))
+    return n
+
+
+SECTION_MAX = 1600  # ~400 tokens: keep a section whole below this, else embed its sub-sections
+
+
+def law_units(rows: list[tuple]) -> list[tuple[int, str, str]]:
+    """rows: (id, parent_id, kind, path_ne, heading, text_ne) in reading order.
+    Returns (provision_id, label, text) units to embed: whole sections when short,
+    otherwise each sub-section with the section heading repeated."""
+    children: dict[int, list[tuple]] = {}
+    for r in rows:
+        if r[1] is not None:
+            children.setdefault(r[1], []).append(r)
+    units = []
+    for pid, parent, kind, path_ne, heading, text in rows:
+        if parent is not None or kind == "chapter" or not (text or "").strip():
+            continue
+        label = " ".join(x for x in (path_ne, heading) if x)
+        kids = children.get(pid, [])
+        if kind == "section" and len(text) > SECTION_MAX and kids:
+            intro = text.split(kids[0][5][:30])[0].strip() if kids[0][5] else ""
+            if intro:
+                units.append((pid, label, intro))
+            for k in kids:
+                units.append((k[0], f"{label} › {k[3]}", k[5]))
+        else:
+            units.append((pid, label, text))
+    return units
+
+
+def run_laws() -> int:
+    """Embed parsed laws that have no chunks yet: one chunk per provision
+    (split further only if a single provision is very long)."""
+    n = 0
+    with connect() as conn:
+        docs = conn.execute(
+            """SELECT d.id, d.url, d.title_ne, d.year_bs, d.issuer, d.doc_type, d.published_at
+               FROM legal_document d
+               WHERE d.parsed_at IS NOT NULL
+                 AND NOT EXISTS (SELECT 1 FROM chunks c WHERE c.legal_doc_id = d.id)
+               ORDER BY d.id"""
+        ).fetchall()
+        for doc_id, url, title, year, issuer, doc_type, published_at in docs:
+            rows = conn.execute(
+                """SELECT id, parent_id, kind, path_ne, heading, text_ne FROM legal_provision
+                   WHERE doc_id = %s ORDER BY ord""", (doc_id,)).fetchall()
+            head = f"{title} | {issuer} {doc_type}" + (f" {year}" if year else "")
+            items = []
+            for prov_id, label, text in law_units(rows):
+                for i, piece in enumerate(chunk_text(text, max_chars=SECTION_MAX, overlap=150)):
+                    items.append((prov_id, i, f"{head}\n{label}\n\n{piece}"))
+            if not items:
+                continue
+            vecs = encode([t for _, _, t in items])
+            with conn.cursor() as cur:
+                cur.executemany(
+                    """INSERT INTO chunks (notice_id, attachment_id, provision_id, legal_doc_id, chunk_index,
+                                           content, source_url, published_at, embedding)
+                       VALUES (NULL, NULL, %s, %s, %s, %s, %s, %s, %s)""",
+                    [(p, doc_id, i, t, url, published_at, v) for (p, i, t), v in zip(items, vecs)],
+                )
+            conn.commit()
+            n += 1
+            log.info("embedded law %s (%d chunks)", doc_id, len(items))
     return n
