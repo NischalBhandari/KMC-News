@@ -110,9 +110,18 @@ EMBED_DEVICE=cpu            # leave the GPU to Surya's vLLM (or lower VLLM_GPU_M
 ```powershell
 pip install -e .[dev,surya]
 kmc-rag worker --once                 # drain the queue and exit
-kmc-rag worker                        # or keep running, checking every 5 min
 kmc-rag worker --redo-below-conf 70   # re-OCR weak Tesseract results with Surya
 ```
+
+**Daily schedule (no always-on process).** The Nitro wakes up once a day, empties the queue and exits:
+```powershell
+powershell -ExecutionPolicy Bypass -File D:\kmc_rag\scripts\register_worker_task.ps1   # once
+Start-ScheduledTask -TaskName "KMC-RAG worker"                                          # test run
+```
+It runs daily at 08:00, one hour after the server's 07:00 scrape, and also 10 minutes after you log on. If the laptop
+was off at 08:00, it runs as soon as the laptop is back on. If Surya is the engine, `scripts/worker.ps1` starts Docker Desktop first.
+It exits when the queue is empty, or straight away if the server can't be reached, for example when the laptop is away from home.
+Logs go to `data\logs\worker-*.log`. Running `kmc-rag worker` without `--once` keeps it going and checks every 5 minutes instead.
 
 ### Surya on the Nitro
 
