@@ -18,7 +18,7 @@ def model():
     from sentence_transformers import SentenceTransformer
 
     log.info("loading %s (first run downloads ~2 GB)", settings.embed_model)
-    return SentenceTransformer(settings.embed_model)
+    return SentenceTransformer(settings.embed_model, device=settings.embed_device or None)
 
 
 def encode(texts: list[str]) -> np.ndarray:

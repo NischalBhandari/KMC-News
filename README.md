@@ -76,6 +76,74 @@ docker compose up -d && kmc-rag init-db
   kmc-rag embed
   ```
 
+## Two-machine setup: server + Nitro worker
+
+```
+Ubuntu server (192.168.0.51, 4 GB)             Nitro laptop (GPU)
+  Postgres + pgvector (Docker, :5433)  <──LAN──  kmc-rag worker
+  daily: kmc-rag run --scrape-only                 claims new files in the server DB
+  search / MCP server                              downloads them from KMC
+                                                   OCR (Surya on GPU, or Tesseract)
+                                                   embeds (bge-m3) -> writes chunks back
+```
+
+The server only scrapes. New attachments wait in the queue (`extracted_at IS NULL`) until the worker is online.
+Files are claimed one batch at a time with `FOR UPDATE SKIP LOCKED`. A claim older than 30 minutes is treated as
+abandoned, so if the laptop sleeps or leaves the network mid-batch those files are just picked up again.
+While the server is unreachable the worker backs off (30 s up to 30 min) and keeps retrying.
+
+**Server**
+```bash
+git pull && . .venv/bin/activate && pip install -e .[dev] && kmc-rag init-db   # adds the new columns
+# let the Nitro connect (LAN only), and change the default DB password first
+sudo ufw allow from 192.168.0.0/24 to any port 5433 proto tcp
+# crontab -e:  0 7 * * *  cd /var/www/KMC-News && .venv/bin/kmc-rag run --scrape-only >> data/logs/cron.log 2>&1
+```
+`kmc-rag extract` still works on the server as a Tesseract fallback if the laptop is away for a long time.
+
+**Nitro (Windows)**: `.env`
+```
+DATABASE_URL=postgresql://kmc:<password>@192.168.0.51:5433/kmc_rag
+OCR_ENGINE=surya
+EMBED_DEVICE=cpu            # leave the GPU to Surya's vLLM (or lower VLLM_GPU_MEMORY_UTILIZATION)
+```
+```powershell
+pip install -e .[dev,surya]
+kmc-rag worker --once                 # drain the queue and exit
+kmc-rag worker                        # or keep running, checking every 5 min
+kmc-rag worker --redo-below-conf 70   # re-OCR weak Tesseract results with Surya
+```
+
+### Surya on the Nitro
+
+Surya 2.5 is a 689M-parameter OCR model. It runs as a small Python client, and the model itself runs in an inference server
+that Surya starts on first use:
+- **NVIDIA GPU (default):** vLLM in Docker. It needs Docker Desktop (WSL2 backend) with GPU support. Check with
+  `docker run --rm --gpus all nvidia/cuda:12.4.1-base-ubuntu22.04 nvidia-smi`. On a 4-6 GB card, set
+  `VLLM_MAX_MODEL_LEN=8192` and `VLLM_GPU_MEMORY_UTILIZATION=0.7` in `.env`.
+- **Fallback:** `SURYA_INFERENCE_BACKEND=llamacpp`, with a CUDA build of llama.cpp's `llama-server` on PATH.
+- You can also start the server yourself and set `SURYA_INFERENCE_URL=http://127.0.0.1:PORT/v1`.
+
+It is too heavy for the Celeron server (about 4 GB of RAM on its own and very slow on CPU), so keep Tesseract there.
+Surya's Nepali score on its own benchmark is modest (61.6% pass rate), so measure it on KMC scans before switching.
+The model weights are free for personal use, research and small startups. See Surya's license before commercial use.
+
+## Measuring OCR (CER)
+
+```bash
+kmc-rag eval sample --n 15        # picks 15 scans from worst to best confidence -> eval/samples/
+```
+Open each `eval/samples/<id>.jpg` next to `<id>.gt.txt`. Correct the pre-filled text so it matches the notice exactly,
+then delete the `# TODO` first line. Use `--blank` to type from scratch. Pre-filled text is faster, but it favours
+Tesseract if you only skim it.
+```bash
+kmc-rag eval run --engine tesseract   # or surya, or db (text already stored)
+kmc-rag eval run --engine surya --show
+```
+This prints CER (character error rate, length-weighted; whitespace is ignored) and date recall. Dates like
+`२०८३/०८/२०` are counted as found only if the engine got all their digits right. Results are saved to `eval/results/*.csv`.
+The ground-truth `.gt.txt` and `.json` files are committed. Images are not committed and are re-downloaded when needed.
+
 ## Usage
 
 ```powershell
@@ -131,7 +199,9 @@ source URL and publish time so answers can cite the original notice.
 
 ## Roadmap
 
-- Better OCR for low-res scans (try PaddleOCR / Surya / a vision LLM and compare on a labelled sample)
+- Compare more OCR engines with `kmc-rag eval` (PaddleOCR, a vision LLM)
+- Query embeddings on the server: bge-m3 needs ~2.3 GB RAM; consider a small CPU model for queries only if
+  memory is tight (it must match the model used for the stored chunks)
 - BS ↔ AD date handling for date-range questions
 - Hybrid search (Postgres full-text + vector) and a reranker
 - More sources: OPMCM cabinet decisions (WordPress), Nepal Gazette (rajpatra.dop.gov.np), ministries

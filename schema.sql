@@ -47,3 +47,9 @@ CREATE INDEX IF NOT EXISTS chunks_embedding_hnsw
     ON chunks USING hnsw (embedding vector_cosine_ops);
 CREATE INDEX IF NOT EXISTS chunks_published_at ON chunks (published_at DESC);
 CREATE INDEX IF NOT EXISTS notices_published_at ON notices (published_at DESC);
+
+-- v0.3: OCR engine + worker claims (safe to re-run: kmc-rag init-db)
+ALTER TABLE attachments ADD COLUMN IF NOT EXISTS ocr_engine TEXT;
+ALTER TABLE attachments ADD COLUMN IF NOT EXISTS claimed_by TEXT;
+ALTER TABLE attachments ADD COLUMN IF NOT EXISTS claimed_at TIMESTAMPTZ;
+CREATE INDEX IF NOT EXISTS attachments_pending ON attachments (id) WHERE extracted_at IS NULL;

@@ -173,7 +173,8 @@ def clean_ocr(text: str) -> str:
 
 
 # ---------------------------------------------------------------- file types
-def extract_pdf(path: Path) -> tuple[str, str, float | None]:
+def extract_pdf(path: Path, ocr=None) -> tuple[str, str, float | None]:
+    ocr = ocr or ocr_image
     with fitz.open(path) as doc:
         text = "\n".join(page.get_text() for page in doc).strip()
         if len(text) > 100 and not is_broken_text(text):
@@ -188,7 +189,7 @@ def extract_pdf(path: Path) -> tuple[str, str, float | None]:
             pix = page.get_pixmap(dpi=300, colorspace=fitz.csGRAY)
             img = Image.frombytes("L", (pix.width, pix.height), pix.samples)
             del pix
-            t, c = ocr_image(img)
+            t, c = ocr(img)
             parts.append(t)
             confs.append(c)
     return "\n\n".join(parts), "ocr", (sum(confs) / len(confs) if confs else None)
@@ -211,13 +212,14 @@ class Unsupported(Exception):
     pass
 
 
-def extract_file(path: Path) -> tuple[str, str, float | None]:
+def extract_file(path: Path, ocr=None) -> tuple[str, str, float | None]:
+    """ocr: an engine from engines.get_engine(); defaults to Tesseract."""
     ext = path.suffix.lower()
     if ext == ".pdf":
-        return extract_pdf(path)
+        return extract_pdf(path, ocr)
     if ext in IMAGE_EXTS:
         with Image.open(path) as img:
-            text, conf = ocr_image(img)
+            text, conf = (ocr or ocr_image)(img)
         return text, "ocr", conf
     if ext == ".docx":
         return extract_docx(path)
@@ -232,16 +234,56 @@ def clean_text(text: str) -> str:
 
 
 # ---------------------------------------------------------------- DB runner
+def ensure_local(local_path: str | None, file_url: str, http=None) -> Path:
+    """Return a local copy of an attachment. On the Nitro worker the server's
+    file paths don't exist, so the file is fetched (politely) from KMC."""
+    if local_path and Path(local_path).exists():
+        return Path(local_path)
+    from .scraper import PoliteClient, download
+
+    path, _ = download(http or PoliteClient(), file_url)
+    return path
+
+
+def process_attachment(conn, att_id: int, notice_id: int, local_path: str | None, file_url: str,
+                       engine: str, redo: bool = False, http=None) -> str:
+    """Extract one attachment and write the result back (commits)."""
+    from .engines import get_engine
+
+    try:
+        path = ensure_local(local_path, file_url, http)
+        text, method, conf = extract_file(path, get_engine(engine))
+    except Unsupported as e:
+        text, method, conf = None, "unsupported", None
+        log.info("skip %s (unsupported type %s)", file_url, e)
+    except Exception as e:
+        text, method, conf = None, f"failed: {type(e).__name__}", None
+        log.error("extract %s: %s", file_url, e)
+    conn.execute(
+        """UPDATE attachments SET text = %s, text_method = %s, ocr_conf = %s,
+               ocr_engine = %s, extracted_at = now(), claimed_by = NULL, claimed_at = NULL
+           WHERE id = %s""",
+        (text, method, conf, engine if method == "ocr" else None, att_id),
+    )
+    if redo:
+        conn.execute("DELETE FROM chunks WHERE notice_id = %s", (notice_id,))
+    conn.commit()
+    log.info("extracted %s (%s/%s, conf=%s, %d chars)", file_url.rsplit("/", 1)[-1], method, engine,
+             None if conf is None else round(conf, 1), len(text or ""))
+    return method
+
+
 def run(limit: int | None = None, redo: bool = False, only_method: str | None = None,
-        below_conf: float | None = None) -> int:
-    """Extract text for downloaded attachments.
+        below_conf: float | None = None, engine: str | None = None) -> int:
+    """Extract text for attachments in one batch (see worker.py for the loop).
 
     Failures and unsupported types (.doc, .xls ...) are recorded with
     extracted_at set, so they never block embedding of their notice.
     With redo=True already-processed files are done again and the chunks of
     their notices are deleted so `embed` re-embeds them.
     """
-    where = ["local_path IS NOT NULL"]
+    engine = engine or settings.ocr_engine
+    where = ["(local_path IS NOT NULL OR file_url IS NOT NULL)"]
     params: list = []
     if redo:
         if only_method == "failed":
@@ -254,32 +296,18 @@ def run(limit: int | None = None, redo: bool = False, only_method: str | None = 
             params.append(below_conf)
     else:
         where.append("extracted_at IS NULL")
-    sql = f"SELECT id, notice_id, local_path FROM attachments WHERE {' AND '.join(where)} ORDER BY id"
+        # leave files a worker is busy with alone (claims expire after 30 min)
+        where.append("(claimed_at IS NULL OR claimed_at < now() - interval '30 minutes')")
+    sql = (f"SELECT id, notice_id, local_path, file_url FROM attachments "
+           f"WHERE {' AND '.join(where)} ORDER BY id")
     if limit:
         sql += f" LIMIT {int(limit)}"
 
     done = 0
     with connect() as conn:
         rows = conn.execute(sql, params).fetchall()
-        log.info("%d files to extract", len(rows))
-        for att_id, notice_id, local_path in rows:
-            try:
-                text, method, conf = extract_file(Path(local_path))
-            except Unsupported as e:
-                text, method, conf = None, "unsupported", None
-                log.info("skip %s (unsupported type %s)", local_path, e)
-            except Exception as e:
-                text, method, conf = None, f"failed: {type(e).__name__}", None
-                log.error("extract %s: %s", local_path, e)
-            conn.execute(
-                """UPDATE attachments SET text = %s, text_method = %s, ocr_conf = %s,
-                       extracted_at = now() WHERE id = %s""",
-                (text, method, conf, att_id),
-            )
-            if redo:
-                conn.execute("DELETE FROM chunks WHERE notice_id = %s", (notice_id,))
-            conn.commit()
+        log.info("%d files to extract with %s", len(rows), engine)
+        for att_id, notice_id, local_path, file_url in rows:
+            process_attachment(conn, att_id, notice_id, local_path, file_url, engine, redo=redo)
             done += 1
-            log.info("extracted %s (%s, conf=%s, %d chars)", Path(local_path).name, method,
-                     None if conf is None else round(conf, 1), len(text or ""))
     return done

@@ -29,6 +29,13 @@ ocr_output/
 *.log
 logs/
 
+# OCR eval: keep ground truth (.gt.txt/.json) and results, not the scans
+eval/samples/*.jpg
+eval/samples/*.jpeg
+eval/samples/*.png
+eval/samples/*.webp
+eval/samples/*.pdf
+
 # Tesseract models downloaded by scripts/install_tessdata_best.sh
 tessdata/
 

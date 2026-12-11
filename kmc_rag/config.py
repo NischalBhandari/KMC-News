@@ -18,10 +18,14 @@ class Settings:
     ocr_langs: str = os.getenv("OCR_LANGS", "nep")
     # Folder with tessdata_best models (scripts/install_tessdata_best.sh); empty = system default
     tessdata_dir: str = os.getenv("TESSDATA_DIR", "")
+    # OCR engine: tesseract (CPU) or surya (GPU, optional extra)
+    ocr_engine: str = os.getenv("OCR_ENGINE", "tesseract")
     # Cap OCR'd pages per PDF so a 200-page budget book doesn't stall a small server
     ocr_max_pages: int = int(os.getenv("OCR_MAX_PAGES", "20"))
     embed_model: str = os.getenv("EMBED_MODEL", "BAAI/bge-m3")
     embed_dim: int = int(os.getenv("EMBED_DIM", "1024"))
+    # "" = auto (CUDA if available). Use "cpu" on the worker if Surya's vLLM holds the GPU.
+    embed_device: str = os.getenv("EMBED_DEVICE", "")
     base_url: str = "https://kathmandu.gov.np"
     user_agent: str = "kmc-rag/0.1 (personal research project; polite crawler)"
 
