@@ -93,6 +93,22 @@ def base_title(title: str) -> str:
     return re.sub(r"\s+", " ", t).strip()
 
 
+# Laws re-issued every fiscal year under varying titles: each year's act replaces
+# the previous one ('कामपा आर्थिक ऐन २०७८' -> '... आर्थिक ऐन, २०७९' -> '... बनेको आर्थिक ऐन, २०८०').
+ANNUAL_FAMILIES = [
+    (re.compile(r"आर्थिक\s*ऐन"), "आर्थिक ऐन (annual)"),
+    (re.compile(r"विनियोजन\s*ऐन"), "विनियोजन ऐन (annual)"),
+]
+
+
+def version_family(title: str, base: str | None) -> str | None:
+    """Key under which newer years replace older ones."""
+    for rx, key in ANNUAL_FAMILIES:
+        if rx.search(title or ""):
+            return key
+    return base
+
+
 def amendment_target(title: str) -> str | None:
     """'... महानगर प्रहरी ऐन २०८० लाई संशोधन गर्न बनेको ऐन २०८२' -> 'महानगर प्रहरी ऐन २०८०'."""
     m = re.search(r"(.+?)\s*लाई\s*संशोधन", title)
@@ -371,7 +387,7 @@ def link_versions(conn) -> None:
     for d in docs:
         if d[6] or not d[2] or d[5] is None or d[4] in ("budget",):
             continue
-        by_key.setdefault((d[3], d[4], d[2]), []).append(d)
+        by_key.setdefault((d[3], d[4], version_family(d[1], d[2])), []).append(d)
     for group in by_key.values():
         group.sort(key=lambda d: d[5])
         for older, newer in zip(group, group[1:]):

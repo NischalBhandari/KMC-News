@@ -180,6 +180,8 @@ each item is an ordinary KMC notice page with a PDF. The Nitro worker then handl
   स्थानीय स्वायत्त शासन ऐन, २०५५ (repealed by स्थानीय सरकार सञ्चालन ऐन, २०७४) and खाद्य ऐन, २०२३ (repealed by खाद्य
   स्वच्छता तथा गुणस्तर ऐन, २०८१). Unprefixed acts from before 2074 are classified as federal (rank 20), not KMC.
   With `--include-superseded`, old text ranks at half its score and carries a REPEALED/SUPERSEDED warning plus `replaced_by`.
+- **Annual acts:** KMC's आर्थिक ऐन (and विनियोजन ऐन) is re-issued every fiscal year under changing titles. Each year's act
+  replaces the previous one, so `कामपा आर्थिक ऐन २०७८` becomes `superseded` once the २०७९/२०८० act is in the library.
 - **Duplicates:** when KMC publishes the same law twice (two pages, or the same PDF under two URLs), only one copy is
   kept. The other gets status `duplicate` and loses its provisions and chunks. Search also drops repeated text.
 - **Existing data:** `kmc-rag law refresh` re-classifies, removes duplicates and re-links versions and repeals. It does no
@@ -301,3 +303,12 @@ source URL and publish time so answers can cite the original notice.
 - BS ↔ AD date handling for date-range questions
 - Hybrid search (Postgres full-text + vector) and a reranker
 - More sources: OPMCM cabinet decisions (WordPress), Nepal Gazette (rajpatra.dop.gov.np), ministries
+
+**Reranking.** Fused candidates are re-scored before the top k are returned (`RERANKER` in `.env`):
+- `heuristic` (default): needs no model and takes about 0 ms. Chunks get lower scores for low text quality (many one- or
+  two-word lines, words split by OCR) and higher scores when they actually contain the question's words. An OCR'd form
+  that only matched on the vector side drops below real provisions. Each result shows `rerank: {quality, coverage}`.
+- `onnx`: adds the bge-reranker-v2-m3 cross-encoder (int8, about 570 MB) on the top `RERANK_TOP` candidates. Export it on
+  the Nitro with `kmc-rag reranker export`, copy `models/bge-reranker-onnx/` to the server, then run `kmc-rag reranker bench`.
+  On a 2-core Celeron it is likely too slow. If one search exceeds `RERANK_BUDGET_MS`, it switches itself off until
+  restart. A missing or broken model falls back to `heuristic`.

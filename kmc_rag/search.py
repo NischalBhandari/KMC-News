@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 
 from .db import connect
 from .query_embed import encode_query
+from .rerank import rerank
 
 RRF_K = 60
 OLD_LAW_FACTOR = 0.5   # superseded/repealed text (only shown with include_superseded) ranks lower
@@ -87,22 +88,30 @@ def search(query: str, k: int = 8, since_days: int | None = None, scope: str = "
                WHERE c.id = ANY(%s)""", (list(ranks),)).fetchall()
         by_id = {r[0]: r for r in rows}
         repealers = _repealers(conn, {r[7] for r in rows if r[13] in ("superseded", "repealed")})
+    cands, best = [], {}
     for cid, r in by_id.items():
-        if r[13] in ("superseded", "repealed"):
-            ranks[cid] *= OLD_LAW_FACTOR
+        key = _dedupe_key(r[1])  # one candidate per distinct text, before the (costly) reranker
+        if key in best and ranks[best[key]] >= ranks[cid]:
+            continue
+        best[key] = cid
+    for cid in best.values():
+        r = by_id[cid]
+        fused = ranks[cid] * (OLD_LAW_FACTOR if r[13] in ("superseded", "repealed") else 1.0)
+        cands.append({"id": cid, "fused": fused, "content": r[1], "extract_method": r[18]})
+    cands = rerank(query, tokens(query), cands)
     out, seen = [], set()
-    for cid, score in sorted(ranks.items(), key=lambda x: -x[1]):
+    for c in cands:
         if len(out) >= k:
             break
-        r = by_id.get(cid)
-        if r is None:
-            continue
+        cid, score, r = c["id"], c["score"], by_id[c["id"]]
         key = _dedupe_key(r[1])
         if key in seen:
             continue  # same text from a re-published copy or a repeated section
         seen.add(key)
         item = {"score": round(score, 4), "url": r[2], "published_at": r[3].isoformat() if r[3] else None,
                 "text": r[1], "retrieval": "hybrid" if qv is not None else "keyword-only"}
+        if c.get("rerank"):
+            item["rerank"] = c["rerank"]
         if r[4] is None:
             item.update(kind="notice", title=r[5], office=r[6])
         else:

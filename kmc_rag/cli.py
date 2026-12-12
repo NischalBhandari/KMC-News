@@ -66,6 +66,10 @@ def main() -> None:
     qsub.add_parser("download", help="fetch Xenova/bge-m3 int8 ONNX (~570 MB) into QUERY_ONNX_DIR")
     qsub.add_parser("bench", help="measure load time, query latency and peak RAM here")
     qsub.add_parser("check", help="(Nitro) compare ONNX query vectors with the document model")
+    rr = sub.add_parser("reranker", help="optional cross-encoder reranker (RERANKER=onnx)")
+    rrsub = rr.add_subparsers(dest="rr_cmd", required=True)
+    rrsub.add_parser("export", help="(Nitro) export BAAI/bge-reranker-v2-m3 to int8 ONNX in RERANK_ONNX_DIR")
+    rrsub.add_parser("bench", help="(server) time the reranker on RERANK_TOP pairs and say if it fits")
     mp = sub.add_parser("embed", help="chunk + embed notices into pgvector")
     mp.add_argument("--min-conf", type=float, default=0.0, help="skip OCR text below this confidence")
     rp = sub.add_parser("run", help="scrape + extract + embed (for the daily schedule)")
@@ -156,6 +160,12 @@ def main() -> None:
             print(json.dumps(q.bench(), indent=2))
         else:
             print("cosine(onnx int8, document model):", q.check_against_st())
+    elif a.cmd == "reranker":
+        from . import rerank as rr
+        if a.rr_cmd == "export":
+            print(rr.export())
+        else:
+            print(json.dumps(rr.bench(), indent=2))
     elif a.cmd == "search":
         from .search import search
         print(json.dumps(search(a.query, k=a.k, since_days=a.since_days, scope=a.scope,
