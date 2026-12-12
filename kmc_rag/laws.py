@@ -22,99 +22,29 @@ TO_ASCII = str.maketrans(NE_DIGITS, "0123456789")
 NUM = r"[०-९0-9]+"
 
 # ------------------------------------------------------------------ classification
-# KMC law-library categories: /np/contents/law/<category>
-CATEGORIES = {
-    "act": ("act", "kmc"), "by-law": ("bylaw", "kmc"), "criteria": ("criteria", "kmc"),
-    "directives": ("directive", "kmc"), "procedure": ("procedure", "kmc"),
-    "regulation": ("regulation", "kmc"), "others": ("other", "kmc"),
-    "existing-laws": ("other", "kmc"), "federal-law": ("act", "federal"),
-    "provincial-law": ("act", "province"),
-}
-# title keyword -> doc_type (checked in order; more specific first)
-TITLE_TYPES = [
-    ("अध्यादेश", "ordinance"), ("नियमावली", "rule"), ("विनियमावली", "regulation"),
-    ("विनियम", "regulation"), ("उपनियम", "bylaw"), ("निर्देशिका", "directive"),
-    ("कार्यविधि", "procedure"), ("मापदण्ड", "criteria"), ("नीति", "policy"),
-    ("बजेट", "budget"), ("ऐन", "act"),
-]
-RANK = {  # lower = higher authority
-    ("federal", "constitution"): 10, ("federal", "act"): 20, ("federal", "ordinance"): 20,
-    ("federal", "rule"): 30, ("province", "act"): 40, ("province", "rule"): 45,
-    ("kmc", "act"): 50, ("kmc", "budget"): 50, ("kmc", "bylaw"): 60, ("kmc", "regulation"): 60,
-    ("kmc", "rule"): 60,
-}
-KMC_MARK = re.compile(r"महानगरपालिका|कामपा|का\.म\.पा|नगरपालिका|नगर\s*सभा|गाउँपालिका")
-KNOWN_FEDERAL = re.compile(
-    r"स्थानीय\s*सरकार\s*सञ्चालन|स्थानीय\s*स्वायत्त?\s*शासन|खाद्य\s*स्वच्छता|उपभोक्ता\s*संरक्षण|^कम्पनी\s*ऐन|"
-    r"^श्रम\s*ऐन|औद्योगिक\s*व्यवसाय|^आयकर|मूल्य\s*अभिवृद्धि\s*कर|^भवन\s*ऐन|विदेशी\s*लगानी|"
-    r"अन्तर\s*सरकारी\s*वित्त|वातावरण\s*संरक्षण|फोहोरमैला\s*व्यवस्थापन\s*ऐन|सार्वजनिक\s*खरिद")
-KMC_MADE = {"act", "by-law", "regulation", "criteria", "directives", "procedure"}
-DEFAULT_RANK = 70  # directives, criteria, procedures, policies, others
+# All classification, ranking and version rules live in config/precedence.yaml
+# (see precedence_config.py / precedence.py). These wrappers keep the old API.
 NOTICE_RANK = 90
 
 
 def classify(title: str, category: str | None) -> dict:
-    doc_type, issuer = CATEGORIES.get(category or "", ("other", "kmc"))
-    for kw, t in TITLE_TYPES:
-        if kw in title:
-            doc_type = t
-            break
-    if "संविधान" in title:
-        doc_type, issuer = "constitution", "federal"
-    years = [int(y) for y in re.findall(r"(?<!\d)(\d{4})(?!\d)", title.translate(TO_ASCII)) if 1990 <= int(y) <= 2200]
-    year = max(years) if years else None
-    is_amendment = "संशोधन" in title
-    if "प्रदेश" in title and doc_type in ("act", "rule", "ordinance"):
-        issuer = "province"
-    elif issuer == "kmc" and doc_type in ("act", "rule", "ordinance") and not KMC_MARK.search(title):
-        # Local bodies could not make acts/rules before the Local Government Operation Act 2074,
-        # and outside the KMC-made categories an unprefixed act is a federal one
-        # (e.g. 'स्थानीय स्वायत्त शासन ऐन, २०५५' listed under existing laws).
-        if (year is not None and year < 2074) or category not in KMC_MADE or KNOWN_FEDERAL.search(title):
-            issuer = "federal"
-    return {
-        "doc_type": doc_type, "issuer": issuer,
-        "level_rank": RANK.get((issuer, doc_type), DEFAULT_RANK),
-        "year_bs": year,
-        "is_amendment": is_amendment,
-        "base_title": base_title(title),
-    }
+    from .precedence_config import load
+
+    c = load().classify(title, category)
+    return {"doc_type": c["doc_type"], "issuer": c["issuer"], "level_rank": c["level_rank"],
+            "year_bs": c["year"], "is_amendment": c["is_amendment"], "base_title": c["base_title"]}
 
 
 def base_title(title: str) -> str:
-    """Title without issuer prefix, years, punctuation and amendment words:
-    'काठमाडौँ महानगरपालिका राजस्व ऐन, २०८२' -> 'राजस्व ऐन'."""
-    t = title.translate(TO_ASCII)
-    t = re.sub(r"\(.*?\)", " ", t)
-    t = re.sub(r"काठमाडौ[ँं]\s*महानगरपालिका(को)?", " ", t)
-    t = re.sub(r"\d{4}([_/\-]\d{2,4})?", " ", t)
-    t = re.sub(r"(पहिलो|दोस्रो|तेस्रो|चौथो)?\s*संशोधन", " ", t)
-    t = re.sub(r"[,.।:;\-–—_()\"'“”]", " ", t)
-    return re.sub(r"\s+", " ", t).strip()
+    from .precedence_config import load
+
+    return load().base_title(title)
 
 
-# Laws re-issued every fiscal year under varying titles: each year's act replaces
-# the previous one ('कामपा आर्थिक ऐन २०७८' -> '... आर्थिक ऐन, २०७९' -> '... बनेको आर्थिक ऐन, २०८०').
-ANNUAL_FAMILIES = [
-    (re.compile(r"आर्थिक\s*ऐन"), "आर्थिक ऐन (annual)"),
-    (re.compile(r"विनियोजन\s*ऐन"), "विनियोजन ऐन (annual)"),
-]
+def categories() -> list[str]:
+    from .precedence_config import load
 
-
-def version_family(title: str, base: str | None) -> str | None:
-    """Key under which newer years replace older ones."""
-    for rx, key in ANNUAL_FAMILIES:
-        if rx.search(title or ""):
-            return key
-    return base
-
-
-def amendment_target(title: str) -> str | None:
-    """'... महानगर प्रहरी ऐन २०८० लाई संशोधन गर्न बनेको ऐन २०८२' -> 'महानगर प्रहरी ऐन २०८०'."""
-    m = re.search(r"(.+?)\s*लाई\s*संशोधन", title)
-    if not m:
-        return None
-    return re.sub(r"^काठमाडौ[ँं]\s*महानगरपालिका(को)?\s*", "", m.group(1)).strip()
+    return list(load().categories)
 
 
 # ------------------------------------------------------------------ provision splitter
@@ -322,16 +252,6 @@ def parse_documents(redo: bool = False) -> int:
                    WHERE d.id = %s AND a.text IS NOT NULL ORDER BY a.id""", (doc_id,)).fetchall()
             text = "\n\n".join(unique_texts([t for t, _ in atts]))
             method = ",".join(sorted({m for _, m in atts})) or None
-            year = conn.execute("SELECT year_bs FROM legal_document WHERE id = %s", (doc_id,)).fetchone()[0]
-            h = text_hash(text)
-            conn.execute("UPDATE legal_document SET content_hash = %s WHERE id = %s", (h, doc_id))
-            # a copy of a document that is already parsed: keep that one
-            orig = next((d for d in find_duplicates(conn, doc_id, title, year, h, text)
-                         if _has_provisions(conn, d)), None)
-            if orig is not None:
-                mark_duplicate(conn, doc_id, orig)
-                conn.commit()
-                continue
             conn.execute("DELETE FROM legal_provision WHERE doc_id = %s", (doc_id,))
             ord_ = 0
             seen_prov: set[str] = set()
@@ -360,7 +280,10 @@ def parse_documents(redo: bool = False) -> int:
             conn.commit()
             n += 1
             log.info("parsed law %s: %d provisions (%s)", doc_id, ord_, title[:60])
-        link_versions(conn)
+    # duplicates, versions and statuses: rules in config/precedence.yaml
+    from .precedence import refresh
+
+    refresh()
     return n
 
 
@@ -371,105 +294,6 @@ def _insert_provision(conn, doc_id, parent_id, ord_, p: Provision, method, text)
            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id""",
         (doc_id, parent_id, ord_, p.kind, p.path_ne, p.path, p.heading or None, text or "",
          p.is_table, method)).fetchone()[0]
-
-
-def link_versions(conn) -> None:
-    """Automatic precedence (source='auto'; manual relations/status always win):
-    * same issuer + type + base title, newer year  -> newer 'replaces' older;
-      older becomes 'superseded' and its provisions get effective_to
-    * '<X> लाई संशोधन गर्न बनेको ऐन'               -> amendment 'amends' X; X becomes 'amended'
-    """
-    docs = conn.execute(
-        """SELECT id, title_ne, base_title, issuer, doc_type, year_bs, is_amendment, published_at
-           FROM legal_document WHERE duplicate_of IS NULL"""
-    ).fetchall()
-    by_key: dict[tuple, list] = {}
-    for d in docs:
-        if d[6] or not d[2] or d[5] is None or d[4] in ("budget",):
-            continue
-        by_key.setdefault((d[3], d[4], version_family(d[1], d[2])), []).append(d)
-    for group in by_key.values():
-        group.sort(key=lambda d: d[5])
-        for older, newer in zip(group, group[1:]):
-            if newer[5] > older[5]:
-                _relate(conn, newer[0], older[0], "replaces", "same title, newer year")
-                _auto_status(conn, older[0], "superseded", f"replaced by #{newer[0]} ({newer[1]})")
-                conn.execute(
-                    """UPDATE legal_provision SET effective_to = COALESCE(effective_to, %s::timestamptz::date)
-                       WHERE doc_id = %s""", (newer[7], older[0]))
-    for d in docs:
-        if not d[6]:
-            continue
-        target = amendment_target(d[1])
-        if not target:
-            continue
-        hit = conn.execute(
-            """SELECT id FROM legal_document WHERE id <> %s AND NOT is_amendment AND duplicate_of IS NULL
-               ORDER BY similarity(title_ne, %s) DESC LIMIT 1""", (d[0], target)).fetchone()
-        if hit and conn.execute("SELECT similarity(title_ne, %s) FROM legal_document WHERE id = %s",
-                                (target, hit[0])).fetchone()[0] > 0.45:
-            _relate(conn, d[0], hit[0], "amends", f"title says it amends '{target}'")
-            _auto_status(conn, hit[0], "amended", f"amended by #{d[0]} ({d[1]})")
-    detect_repeals(conn)
-    conn.execute("""UPDATE legal_document SET status = 'in_force', status_source = 'auto',
-                        status_note = 'no newer version found in the KMC library'
-                    WHERE status = 'unknown' AND status_source IS NULL AND doc_type <> 'budget'""")
-    conn.commit()
-
-
-def _relate(conn, a, b, rel, note, source: str = "auto") -> None:
-    conn.execute(
-        """INSERT INTO legal_relation (from_doc, to_doc, relation, source, note)
-           VALUES (%s, %s, %s, %s, %s) ON CONFLICT (from_doc, to_doc, relation) DO NOTHING""",
-        (a, b, rel, source, note))
-
-
-# strength of an automatic status: a weaker one never overwrites a stronger one
-STATUS_WEIGHT = {"unknown": 0, "in_force": 1, "amended": 2, "superseded": 3, "repealed": 4, "duplicate": 5}
-
-
-def _auto_status(conn, doc_id, status, note, source: str = "auto") -> int:
-    # never overwrite a status a human set
-    row = conn.execute("SELECT status, status_source FROM legal_document WHERE id = %s", (doc_id,)).fetchone()
-    if not row or row[1] == "manual":
-        return 0
-    cur, cur_src = row
-    if cur == status and cur_src in ("auto", "curated"):
-        return 0
-    if cur_src in ("auto", "curated") and STATUS_WEIGHT.get(cur, 0) > STATUS_WEIGHT.get(status, 0):
-        return 0
-    conn.execute("UPDATE legal_document SET status = %s, status_source = %s, status_note = %s WHERE id = %s",
-                 (status, source, note, doc_id))
-    return 1
-
-
-def set_status(doc_id: int, status: str, note: str | None = None) -> None:
-    with connect() as conn:
-        conn.execute(
-            """UPDATE legal_document SET status = %s, status_source = 'manual', status_note = %s,
-                   status_checked_at = now() WHERE id = %s""", (status, note, doc_id))
-        if status in ("superseded", "repealed"):
-            conn.execute("UPDATE legal_provision SET effective_to = COALESCE(effective_to, now()::date) "
-                         "WHERE doc_id = %s", (doc_id,))
-        conn.commit()
-
-
-def add_relation(from_doc: int, to_doc: int, relation: str, note: str | None = None) -> None:
-    with connect() as conn:
-        conn.execute(
-            """INSERT INTO legal_relation (from_doc, to_doc, relation, source, note)
-               VALUES (%s, %s, %s, 'manual', %s)
-               ON CONFLICT (from_doc, to_doc, relation) DO UPDATE SET source = 'manual', note = EXCLUDED.note""",
-            (from_doc, to_doc, relation, note))
-        conn.commit()
-    if relation in ("replaces", "repeals"):
-        set_status(to_doc, "superseded" if relation == "replaces" else "repealed", f"{relation} by #{from_doc}")
-    elif relation == "amends":
-        with connect() as conn:
-            conn.execute("""UPDATE legal_document SET status = 'amended', status_source = 'manual',
-                              status_note = %s, status_checked_at = now() WHERE id = %s""",
-                         (f"amended by #{from_doc}", to_doc))
-            conn.commit()
 
 
 # ------------------------------------------------------------------ duplicates
@@ -503,36 +327,6 @@ def norm_title(title: str) -> str:
     return PUNCT_WS.sub("", (title or "").translate(TO_ASCII)).replace("छात्राबास", "छात्रावास")
 
 
-def find_duplicates(conn, doc_id: int, title: str, year, h: str | None, text: str) -> list[int]:
-    """Other documents with the same content: identical text, or the same title
-    and year with near-identical text (two KMC pages for one law)."""
-    found = []
-    if h:
-        found += [r[0] for r in conn.execute(
-            """SELECT id FROM legal_document WHERE content_hash = %s AND id <> %s AND duplicate_of IS NULL
-               ORDER BY id""", (h, doc_id)).fetchall()]
-    from rapidfuzz import fuzz
-    cands = conn.execute(
-        """SELECT d.id, d.title_ne FROM legal_document d
-           WHERE d.id <> %s AND d.duplicate_of IS NULL AND d.year_bs IS NOT DISTINCT FROM %s
-             AND similarity(d.title_ne, %s) > 0.6 ORDER BY d.id""", (doc_id, year, title)).fetchall()
-    for cid, ctitle in cands:
-        if cid in found or norm_title(ctitle) != norm_title(title):
-            continue
-        other = _doc_text(conn, cid)
-        if other and text and fuzz.ratio(norm_text(other)[:20000], norm_text(text)[:20000]) >= 95:
-            found.append(cid)
-    return found
-
-
-def _chunk_count(conn, doc_id: int) -> int:
-    return conn.execute("SELECT count(*) FROM chunks WHERE legal_doc_id = %s", (doc_id,)).fetchone()[0]
-
-
-def _has_provisions(conn, doc_id: int) -> bool:
-    return conn.execute("SELECT EXISTS (SELECT 1 FROM legal_provision WHERE doc_id = %s)", (doc_id,)).fetchone()[0]
-
-
 def _doc_text(conn, doc_id: int) -> str:
     atts = conn.execute(
         """SELECT a.text FROM attachments a JOIN legal_document d ON d.notice_id = a.notice_id
@@ -552,145 +346,28 @@ def mark_duplicate(conn, doc_id: int, original: int) -> None:
     log.info("law %s is a duplicate of %s", doc_id, original)
 
 
-def dedupe_existing(conn) -> dict:
-    """Clean data that was parsed/embedded before de-duplication existed,
-    without re-embedding anything."""
-    stats = {"duplicate_docs": 0, "duplicate_provisions": 0, "duplicate_chunks": 0, "duplicate_rules": 0}
-    docs = conn.execute(
-        """SELECT id, title_ne, year_bs FROM legal_document
-           WHERE duplicate_of IS NULL AND parsed_at IS NOT NULL ORDER BY id""").fetchall()
-    texts = {}
-    for doc_id, title, year in docs:
-        texts[doc_id] = _doc_text(conn, doc_id)
-        conn.execute("UPDATE legal_document SET content_hash = %s WHERE id = %s", (text_hash(texts[doc_id]), doc_id))
-    for doc_id, title, year in docs:
-        if conn.execute("SELECT duplicate_of FROM legal_document WHERE id = %s", (doc_id,)).fetchone()[0]:
-            continue
-        group = find_duplicates(conn, doc_id, title, year, text_hash(texts[doc_id]), texts[doc_id])
-        if not group:
-            continue
-        # keep the copy that is already embedded (most chunks), then the oldest row
-        keep = max([doc_id, *group], key=lambda d: (_chunk_count(conn, d), -d))
-        for d in [doc_id, *group]:
-            if d != keep:
-                mark_duplicate(conn, d, keep)
-                stats["duplicate_docs"] += 1
-    # the same top-level provision twice in one document (text repeated in the file)
-    stats["duplicate_provisions"] = conn.execute(
+def dedupe_within_docs(conn) -> dict:
+    """Remove repeats inside one document (same section printed twice, chunks
+    or rules stored twice), without re-embedding anything."""
+    stats = {}
+    stats["provisions"] = conn.execute(
         """DELETE FROM legal_provision p USING legal_provision q
            WHERE p.doc_id = q.doc_id AND p.parent_id IS NULL AND q.parent_id IS NULL AND p.id > q.id
              AND p.path_ne IS NOT DISTINCT FROM q.path_ne AND length(p.text_ne) > 100
              AND regexp_replace(p.text_ne, '\\s+', '', 'g') = regexp_replace(q.text_ne, '\\s+', '', 'g')""").rowcount
-    stats["duplicate_chunks"] = conn.execute(
+    stats["chunks"] = conn.execute(
         """DELETE FROM chunks c USING chunks o
            WHERE c.legal_doc_id = o.legal_doc_id AND c.id > o.id
              AND regexp_replace(c.content, '\\s+', '', 'g') = regexp_replace(o.content, '\\s+', '', 'g')""").rowcount
-    stats["duplicate_rules"] = conn.execute(
+    stats["rules"] = conn.execute(
         """DELETE FROM legal_rule r USING legal_rule o
            WHERE r.doc_id = o.doc_id AND r.id > o.id AND r.value_text = o.value_text AND r.quote = o.quote
              AND r.attribute IS NOT DISTINCT FROM o.attribute""").rowcount
-    conn.commit()
     return stats
-
-
-# ------------------------------------------------------------------ repeals
-# Repeals the KMC library itself does not show. Federal facts, checked Dec 2026;
-# applied as source 'curated' (a manual status still wins). Each entry:
-# (repealed title pattern, year, repealing law, where it says so)
-KNOWN_REPEALS = [
-    (r"स्थानीय\s*स्वायत्त?\s*शासन\s*ऐन", 2055, "स्थानीय सरकार सञ्चालन ऐन, २०७४", "दफा १३६"),
-    (r"स्थानीय\s*स्वायत्त?\s*शासन\s*नियमावली", 2056, "स्थानीय सरकार सञ्चालन ऐन, २०७४",
-     "parent act (स्थानीय स्वायत्त शासन ऐन, २०५५) repealed"),
-    (r"^खाद्य\s*ऐन", 2023, "खाद्य स्वच्छता तथा गुणस्तर ऐन, २०८१", "खारेजी दफा"),
-    (r"^पशु\s*आहार\s*ऐन", 2033, "खाद्य स्वच्छता तथा गुणस्तर ऐन, २०८१", "खारेजी दफा"),
-    (r"उपभोक्ता\s*संरक्षण\s*ऐन", 2054, "उपभोक्ता संरक्षण ऐन, २०७५", "खारेजी दफा"),
-    (r"^कम्पनी\s*ऐन", 2053, "कम्पनी ऐन, २०६३", "खारेजी दफा"),
-    (r"^श्रम\s*ऐन", 2048, "श्रम ऐन, २०७४", "खारेजी दफा"),
-    (r"औद्योगिक\s*व्यवसाय\s*ऐन", 2049, "औद्योगिक व्यवसाय ऐन, २०७३", "खारेजी दफा"),
-    (r"औद्योगिक\s*व्यवसाय\s*ऐन", 2073, "औद्योगिक व्यवसाय ऐन, २०७६", "खारेजी दफा"),
-    (r"विदेशी\s*लगानी\s*(तथा|र)\s*प्रविधि\s*हस्तान्तरण\s*ऐन", 2049,
-     "विदेशी लगानी तथा प्रविधि हस्तान्तरण ऐन, २०७५", "खारेजी दफा"),
-    (r"^आयकर\s*ऐन", 2031, "आयकर ऐन, २०५८", "खारेजी दफा"),
-]
-REPEAL_WORD = re.compile(r"खारेज")
-LAW_NAME = re.compile(
-    rf"((?:[^\s।,;:()०-९0-9]+\s+){{1,8}}?(?:ऐन|नियमावली|विनियमावली|नियमहरू|कार्यविधि|निर्देशिका|मापदण्ड|उपनियम)\s*,?\s*({NUM}))")
-
-
-def repealed_names(text: str) -> list[tuple[str, int]]:
-    """Law names in a repeal clause: '... खाद्य ऐन, २०२३ खारेज गरिएको छ' -> [('खाद्य ऐन, २०२३', 2023)]."""
-    out = []
-    for sent in re.split(r"[।\n]|\(\s*[०-९0-9]+\s*\)", text):
-        if not REPEAL_WORD.search(sent):
-            continue
-        for m in LAW_NAME.finditer(sent):
-            name = re.sub(r"^(देहायका|देहायको|यो|सो|तथा|र|र\s+)\s*", "", m.group(1).strip())
-            out.append((name, int(_num(m.group(2)))))
-    return out
-
-
-def _find_doc(conn, pattern_or_title: str, year: int, regex: bool):
-    rows = conn.execute(
-        "SELECT id, title_ne FROM legal_document WHERE year_bs = %s AND duplicate_of IS NULL AND NOT is_amendment",
-        (year,)).fetchall()
-    for did, title in rows:
-        t = re.sub(r"^(काठमाडौ[ँं]\s*महानगरपालिका(को)?|नेपाल)\s*", "", title)
-        if regex and re.search(pattern_or_title, t):
-            return did
-        if not regex and norm_title(base_title(t)) == norm_title(base_title(pattern_or_title)):
-            return did
-    return None
-
-
-def detect_repeals(conn) -> int:
-    """Mark repealed laws from (1) the curated list and (2) the repeal
-    ('खारेजी') sections of the laws we hold."""
-    n = 0
-    for pattern, year, by, where in KNOWN_REPEALS:
-        did = _find_doc(conn, pattern, year, regex=True)
-        if did is None:
-            continue
-        by_year = int(_num(re.findall(NUM, by)[-1]))
-        by_id = _find_doc(conn, by, by_year, regex=False)
-        note = f"repealed by {by} ({where})"
-        if by_id:
-            _relate(conn, by_id, did, "repeals", note, source="curated")
-        n += _auto_status(conn, did, "repealed", note, source="curated")
-    provs = conn.execute(
-        """SELECT p.doc_id, d.title_ne, d.year_bs, p.text_ne FROM legal_provision p
-           JOIN legal_document d ON d.id = p.doc_id
-           WHERE d.duplicate_of IS NULL AND (p.heading ~ 'खारेज' OR (p.text_ne ~ 'खारेज' AND p.kind <> 'chapter'))""").fetchall()
-    for doc_id, title, year, text in provs:
-        for name, y in repealed_names(text):
-            if year is not None and y >= year:
-                continue
-            did = _find_doc(conn, name, y, regex=False)
-            if did is None or did == doc_id:
-                continue
-            note = f"repealed by {title} (its repeal section names '{name}')"
-            _relate(conn, doc_id, did, "repeals", note)
-            n += _auto_status(conn, did, "repealed", note)
-    for did in (r[0] for r in conn.execute("SELECT id FROM legal_document WHERE status = 'repealed'").fetchall()):
-        conn.execute("UPDATE legal_provision SET effective_to = COALESCE(effective_to, now()::date) WHERE doc_id = %s",
-                     (did,))
-    return n
 
 
 def refresh() -> dict:
-    """Re-classify, de-duplicate and re-link versions/repeals for data already in
-    the database. Cheap (no OCR, no embedding): safe to run on the server."""
-    with connect() as conn:
-        changed = 0
-        for did, title, cat in conn.execute("SELECT id, title_ne, category FROM legal_document").fetchall():
-            c = classify(title, cat)
-            changed += conn.execute(
-                """UPDATE legal_document SET issuer = %s, doc_type = %s, level_rank = %s, base_title = %s,
-                       year_bs = COALESCE(%s, year_bs), is_amendment = %s
-                   WHERE id = %s AND (issuer, doc_type, level_rank) IS DISTINCT FROM (%s, %s, %s)""",
-                (c["issuer"], c["doc_type"], c["level_rank"], c["base_title"], c["year_bs"], c["is_amendment"],
-                 did, c["issuer"], c["doc_type"], c["level_rank"])).rowcount
-        conn.commit()
-        stats = {"reclassified": changed, **dedupe_existing(conn)}
-        link_versions(conn)
-        stats["status"] = dict(conn.execute("SELECT status, count(*) FROM legal_document GROUP BY 1").fetchall())
-    return stats
+    """Kept for the CLI: see precedence.refresh()."""
+    from .precedence import refresh as _refresh
+
+    return _refresh()

@@ -1,18 +1,10 @@
 from kmc_rag import rerank as rr
-from kmc_rag.laws import base_title, version_family
 from kmc_rag.search import tokens
 
 FORM = "अनुसूची फाराम\n\n" + "\n".join(["पुरा", "नभएकोमा", "कार्या", "लयले", "प्रमाणि", "त पत्र", "सिफारि", "सपत्र",
                                         "जारी", "वडा", "अध्यक्ष", "्नेछ", "कागजात"])
 TABLE = ("अनुसूची-९\n\nविज्ञापन करको दररेट\nक्र.सं\nविवरण\n१\nडिजिटल बोर्ड, ग्लो साइनबोर्ड, स्टिकरबाट गरिने\n"
          "विज्ञापन प्रचार सामग्रीको प्रतिवर्ष प्रतिवर्ग फुट\n७००\nपरिचयपाटी (Sign Board) ६ (छ) वर्ग फुटसम्म\n५००")
-
-
-def test_economic_acts_are_one_annual_family():
-    a, b = "कामपा आर्थिक ऐन २०७८", "काठमाडौँ महानगरपालिकाको अर्थसम्बन्धी प्रस्तावलाई कार्यान्वयन गर्न बनेको आर्थिक ऐन, २०८०"
-    assert version_family(a, base_title(a)) == version_family(b, base_title(b))
-    c = "काठमाडौँ महानगरपालिका राजस्व ऐन, २०८२"
-    assert version_family(c, base_title(c)) == base_title(c)
 
 
 def test_quality_and_coverage():

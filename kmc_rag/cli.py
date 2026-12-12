@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 import logging
 
 
@@ -45,19 +46,34 @@ def main() -> None:
     lp_ = lsub.add_parser("parse", help="split extracted laws into provisions + numeric rules, link versions")
     lp_.add_argument("--redo", action="store_true")
     lsub.add_parser("embed", help="embed parsed law provisions")
-    lsub.add_parser("refresh", help="re-classify, remove duplicates, mark repealed/superseded laws "
-                                    "(no OCR or embedding; run on the server)")
+    lsub.add_parser("refresh", help="apply config/precedence.yaml: re-classify, find duplicates, rebuild "
+                                    "relations and statuses (no OCR or embedding; run on the server)")
+    lc_ = lsub.add_parser("config", help="check config/precedence.yaml and print a summary (no DB changes)")
+    lc_.add_argument("--classify", metavar="TITLE", help="show how a title would be classified")
+    lc_.add_argument("--category", help="category for --classify")
     ll_ = lsub.add_parser("list", help="list laws with status")
     ll_.add_argument("--status")
-    lst = lsub.add_parser("status", help="set a law's status by hand (wins over automatic status)")
+    lex = lsub.add_parser("explain", help="why a law has its status: override, relations, rules applied")
+    lex.add_argument("law_id", type=int)
+    lst = lsub.add_parser("status", help="manual status override (always wins; refresh never changes it)")
     lst.add_argument("law_id", type=int)
-    lst.add_argument("status", choices=["in_force", "amended", "superseded", "repealed", "unknown"])
+    lst.add_argument("status", nargs="?", help="a status defined in the YAML (in_force, repealed ...)")
+    lst.add_argument("--clear", action="store_true", help="remove the override")
     lst.add_argument("--note")
-    lrl = lsub.add_parser("relate", help="record that FROM amends/replaces/repeals TO")
+    lrl = lsub.add_parser("relate", help="manual relation: FROM <relation> TO, e.g. 41 repeals 17")
     lrl.add_argument("from_id", type=int)
-    lrl.add_argument("relation", choices=["amends", "replaces", "repeals", "implements"])
+    lrl.add_argument("relation", help="a relation defined in the YAML (repeals, supersedes, amends ...)")
     lrl.add_argument("to_id", type=int)
     lrl.add_argument("--note")
+    lur = lsub.add_parser("unrelate", help="delete a manual relation by its id (see `law explain`)")
+    lur.add_argument("relation_id", type=int)
+    lrv = lsub.add_parser("review", help="list heuristic suggestions waiting for approve/reject")
+    lrv.add_argument("--rule", help="only suggestions from this rule")
+    for name, hlp in (("approve", "apply suggestions"), ("reject", "reject suggestions (never suggested again)")):
+        x = lsub.add_parser(name, help=hlp)
+        x.add_argument("ids", type=int, nargs="*")
+        x.add_argument("--rule", help="every pending suggestion from this rule")
+        x.add_argument("--note")
     lr_ = lsub.add_parser("rules", help="show extracted numeric rules")
     lr_.add_argument("--topic")
     lr_.add_argument("--keyword")
@@ -132,22 +148,55 @@ def main() -> None:
             from .embed import run_laws
             print(f"embedded {run_laws()} laws")
         elif a.law_cmd == "refresh":
-            print(json.dumps(laws.refresh(), ensure_ascii=False, indent=2))
+            print(json.dumps(laws.refresh(), ensure_ascii=False, indent=2, default=str))
+        elif a.law_cmd == "config":
+            from .precedence_config import load
+            cfg = load()
+            if a.classify:
+                c = cfg.classify(a.classify, a.category)
+                print(json.dumps({k: v for k, v in c.items() if k != "title_norm"}, ensure_ascii=False, indent=2))
+            else:
+                print(json.dumps({"ok": True, **cfg.summary()}, ensure_ascii=False, indent=2))
+        elif a.law_cmd == "explain":
+            from .precedence import explain
+            print(json.dumps(explain(a.law_id), ensure_ascii=False, indent=2, default=str))
+        elif a.law_cmd == "review":
+            from .precedence import review_queue
+            rows = review_queue(a.rule)
+            for r in rows:
+                print(f"{r['id']:>6}  [{r['rule']}] {r['suggestion']}\n        why: {r['why']}"
+                      + (f"  (confidence {r['confidence']})" if r["confidence"] is not None else ""))
+            print(f"{len(rows)} pending. Apply with `kmc-rag law approve ID ...`, "
+                  "dismiss with `kmc-rag law reject ID ...`.")
+        elif a.law_cmd in ("approve", "reject"):
+            from .precedence import decide
+            if not a.ids and not a.rule:
+                sys.exit("give suggestion ids or --rule")
+            print(json.dumps(decide(a.ids, a.law_cmd == "approve", a.note, a.rule), ensure_ascii=False,
+                             indent=2, default=str))
+        elif a.law_cmd == "unrelate":
+            from .precedence import remove_manual_relation
+            print(json.dumps(remove_manual_relation(a.relation_id), ensure_ascii=False, indent=2, default=str))
         elif a.law_cmd == "list":
             from .db import connect
             with connect() as conn:
                 rows = conn.execute(
                     """SELECT id, status, issuer, doc_type, year_bs, title_ne,
-                              (SELECT count(*) FROM legal_provision p WHERE p.doc_id = d.id)
+                              (SELECT count(*) FROM legal_provision p WHERE p.doc_id = d.id), status_source
                        FROM legal_document d WHERE %s::text IS NULL OR status = %s
                        ORDER BY level_rank, year_bs DESC NULLS LAST""", (a.status, a.status)).fetchall()
             for r in rows:
-                print(f"{r[0]:>5} {r[1]:<11} {r[2]:<8} {r[3]:<10} {r[4] or '':<5} {r[6]:>4} prov  {r[5][:70]}")
+                print(f"{r[0]:>5} {r[1]:<11} {(r[7] or ''):<13} {r[2]:<8} {r[3]:<10} {r[4] or '':<5} {r[6]:>4} prov  "
+                      f"{r[5][:70]}")
         elif a.law_cmd == "status":
-            laws.set_status(a.law_id, a.status, a.note)
+            from .precedence import set_override
+            if not a.clear and not a.status:
+                sys.exit("give a status, or --clear")
+            set_override(a.law_id, None if a.clear else a.status, a.note)
             print("ok")
         elif a.law_cmd == "relate":
-            laws.add_relation(a.from_id, a.to_id, a.relation, a.note)
+            from .precedence import add_manual_relation
+            add_manual_relation(a.from_id, a.to_id, a.relation, a.note)
             print("ok")
         elif a.law_cmd == "rules":
             from .search import rules

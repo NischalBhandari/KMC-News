@@ -152,3 +152,29 @@ ALTER TABLE legal_rule ADD COLUMN IF NOT EXISTS attribute TEXT;
 ALTER TABLE legal_document ADD COLUMN IF NOT EXISTS content_hash TEXT;
 ALTER TABLE legal_document ADD COLUMN IF NOT EXISTS duplicate_of BIGINT REFERENCES legal_document(id) ON DELETE SET NULL;
 CREATE INDEX IF NOT EXISTS legal_document_hash ON legal_document (content_hash);
+
+-- v0.6: precedence rules move to config/precedence.yaml
+-- Relations remember which rule made them and whether a person reviewed them.
+ALTER TABLE legal_relation ALTER COLUMN from_doc DROP NOT NULL;   -- declared: the repealing law may not be in the DB
+ALTER TABLE legal_relation ADD COLUMN IF NOT EXISTS from_title   TEXT;        -- its name, when from_doc is NULL
+ALTER TABLE legal_relation ADD COLUMN IF NOT EXISTS rule         TEXT;        -- YAML rule name (series name, repeal_clause ...)
+ALTER TABLE legal_relation ADD COLUMN IF NOT EXISTS confidence   REAL;        -- fuzzy matches: similarity 0-1
+ALTER TABLE legal_relation ADD COLUMN IF NOT EXISTS review_state TEXT;        -- manual | auto | pending | approved | rejected
+ALTER TABLE legal_relation ADD COLUMN IF NOT EXISTS reviewed_at  TIMESTAMPTZ;
+CREATE INDEX IF NOT EXISTS legal_relation_to ON legal_relation (to_doc);
+UPDATE legal_relation SET review_state = 'manual' WHERE source = 'manual' AND review_state IS NULL;
+UPDATE legal_relation r SET relation = 'supersedes' WHERE relation = 'replaces'
+  AND NOT EXISTS (SELECT 1 FROM legal_relation o WHERE o.from_doc = r.from_doc AND o.to_doc = r.to_doc
+                  AND o.relation = 'supersedes');
+ALTER TABLE legal_document ADD COLUMN IF NOT EXISTS status_by TEXT;           -- title of the document that caused the status
+
+-- Manual status decisions. `law refresh` never changes or deletes these rows.
+CREATE TABLE IF NOT EXISTS legal_status_override (
+    doc_id     BIGINT PRIMARY KEY REFERENCES legal_document(id) ON DELETE CASCADE,
+    status     TEXT NOT NULL,
+    note       TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+INSERT INTO legal_status_override (doc_id, status, note)
+SELECT id, status, status_note FROM legal_document WHERE status_source = 'manual'
+ON CONFLICT (doc_id) DO NOTHING;

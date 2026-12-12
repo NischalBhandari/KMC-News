@@ -13,11 +13,17 @@ from mcp.server.mcpserver import MCPServer
 
 from . import search as s
 
+# Every tool here is read-only. Status, relations and overrides change only through the
+# `kmc-rag law ...` CLI on the server (config/precedence.yaml + manual decisions).
+
 INSTRUCTIONS = """Kathmandu Metropolitan City (KMC) notices and business law.
 Rules for answering:
 - Cite every factual claim: law title + provision (e.g. "दफा ५(२)") + URL from the tool result.
 - Quote numbers (sizes, fees, distances, deadlines) exactly as in the quoted text; never compute or round them.
 - Show the law's status. If status is amended/unknown or the text came from OCR, say so.
+- Any result warning (from config/precedence.yaml) must be passed on to the user.
+- `unconfirmed_suggestions` from get_law are unreviewed guesses: you may say "possibly amended by X",
+  never state them as fact.
 - Never present a superseded/repealed law as current. If a result carries a REPEALED/SUPERSEDED
   warning, say so and point to the newer law (replaced_by) instead of quoting the old rule.
 - If no retrieved provision supports an answer, say you could not find a rule and suggest the ward office.

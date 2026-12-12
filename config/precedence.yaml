@@ -1,0 +1,371 @@
+# =====================================================================================
+#  precedence.yaml: which version of a document is the current one, and why
+# =====================================================================================
+#
+#  This file holds every rule that decides document status ("is this still in force?")
+#  and version precedence ("which text wins?"). The Python code is a generic engine; the
+#  corpus-specific knowledge (Nepali law titles, KMC categories, known repeals) lives here,
+#  in git, so you can read, review and change it without touching code.
+#
+#  The model is deliberately generic, so the same file shape works for any RAG corpus
+#  where documents replace each other (laws, policies, product manuals, price lists,
+#  standards, internal wikis ...):
+#
+#    document  - one published item, with fields the rules below can look at:
+#                  title         the title as published
+#                  category      where the source listed it (e.g. KMC library section)
+#                  doc_type      set by `classification` below (act, rule, directive ...)
+#                  issuer        set by `classification` below (federal, province, kmc ...)
+#                  year          set by `classification.year` below (here: Bikram Sambat year)
+#                  is_amendment  set by `classification.amendment` below
+#                  base_title    title with prefixes/years/amendment words removed (`titles`)
+#    relation  - "document A <relation> document B", e.g. A repeals B. Every relation
+#                records its SOURCE (who/what says so) and, for automatic ones, the RULE name.
+#    status    - computed for every document from its relations (see "How status is
+#                decided" below). Provisions of a document whose status `ends_effect` get
+#                an `effective_to` date, so old text drops out of search.
+#
+#  How status is decided (for each document, first match wins):
+#    1. A manual status override (`kmc-rag law status <id> <status>`). Stored in the
+#       database table legal_status_override; `law refresh` NEVER changes or removes it.
+#    2. The document is a confirmed duplicate of another one -> status `duplicate`.
+#    3. Among the ACTIVE relations that point at it (manual ones, auto-applied ones, and
+#       heuristic ones you approved), the one whose source has the highest `priority`
+#       wins; ties go to the relation with the higher `strength`, then to the newest
+#       document. Its `target_status` becomes the status.
+#    4. Otherwise `defaults.status` (or `defaults.status_by_doc_type`).
+#
+#  Heuristic matches are NEVER applied automatically: they wait in a review queue.
+#    kmc-rag law review                list pending suggestions
+#    kmc-rag law approve 12 15         apply suggestions 12 and 15
+#    kmc-rag law reject 13 --note ".." never suggest 13 again (survives every refresh)
+#
+#  After editing this file:
+#    kmc-rag law config                check the file and print a summary (no DB changes)
+#    kmc-rag law refresh               re-classify and rebuild relations + statuses
+#  The search/MCP server re-reads the file automatically when it changes.
+#
+#  Regular expressions use Python syntax (https://docs.python.org/3/library/re.html).
+#  Write them in 'single quotes' so backslashes stay literal. Titles are matched AFTER
+#  digits are normalised (see `titles.digits`), so '\d' matches २०८० as well as 2080.
+# =====================================================================================
+
+version: 1
+
+# -------------------------------------------------------------------------------------
+#  1. statuses: every status a document can have
+# -------------------------------------------------------------------------------------
+#  searchable   false = hidden from search and from the MCP tools unless the caller asks
+#               for old versions (include_superseded=true)
+#  ends_effect  true  = the document's provisions get effective_to (the date the relation
+#               took effect, or the newer document's publish date, or today)
+#  warning      text attached to every search result from such a document. Placeholders:
+#               {note} = why it has this status, {by} = title of the document that caused it.
+#               null = no warning.
+statuses:
+  in_force:
+    searchable: true
+    ends_effect: false
+    warning: null
+  amended:
+    searchable: true
+    ends_effect: false
+    warning: "amended by {by}: read the amendment too"
+  superseded:
+    searchable: false
+    ends_effect: true
+    warning: "SUPERSEDED by {by}: no longer in force; do not rely on this text, cite the newer one"
+  repealed:
+    searchable: false
+    ends_effect: true
+    warning: "REPEALED ({note}): no longer in force; do not rely on this text, cite the newer law"
+  duplicate:
+    searchable: false
+    ends_effect: false
+    warning: "duplicate copy of {by}"
+  unknown:
+    searchable: true
+    ends_effect: false
+    warning: "status unknown: check that this is still in force"
+
+defaults:
+  status: in_force                    # status when nothing points at a document
+  status_note: "no newer version found in the library"
+  status_by_doc_type:                 # exceptions to the default, by doc_type
+    budget: unknown
+
+# When old versions are explicitly requested, multiply their search score by this, so a
+# current text with the same wording always ranks first.
+hidden_result_factor: 0.5
+
+# -------------------------------------------------------------------------------------
+#  2. relations: what each relation type does
+# -------------------------------------------------------------------------------------
+#  A relation reads "FROM <type> TO" (e.g. "Act 2074 repeals Act 2055").
+#  target_status  status given to TO when this relation wins (null = no status effect)
+#  strength       tie-breaker between relations from sources of equal priority
+#  aliases        older names still accepted on the command line / in old data
+relations:
+  repeals:      {target_status: repealed,   strength: 40}
+  supersedes:   {target_status: superseded, strength: 30, aliases: [replaces]}
+  amends:       {target_status: amended,    strength: 20}
+  duplicate_of: {target_status: null,       strength: 0}   # FROM is the copy; handled by `duplicates`
+  implements:   {target_status: null,       strength: 0}   # informational only
+
+# -------------------------------------------------------------------------------------
+#  3. sources: who says so, and who wins when they disagree
+# -------------------------------------------------------------------------------------
+#  priority  higher wins. Order: manual > declared > explicit_text > series > heuristic.
+#  apply     auto   = relations from this source take effect at once
+#            review = they wait in `kmc-rag law review` until you approve them
+#  `manual` and `heuristic` must exist; `heuristic` must stay `review`.
+sources:
+  manual:        {priority: 100, apply: auto}    # kmc-rag law relate / law status (database)
+  declared:      {priority: 90,  apply: auto}    # the `declared` list at the end of this file
+  explicit_text: {priority: 70,  apply: auto}    # the text itself says so (repeal clause, exact amendment title)
+  series:        {priority: 50,  apply: auto}    # `series` rules: newer edition of the same series
+  heuristic:     {priority: 10,  apply: review}  # fuzzy matches: suggestions only
+
+# -------------------------------------------------------------------------------------
+#  4. ranks: authority of a document (lower number = higher authority)
+# -------------------------------------------------------------------------------------
+#  Shown with every result so an answer can say "federal act (20) vs KMC directive (70)".
+#  First row whose issuer AND doc_type match wins ('*' matches anything).
+ranks:
+  default: 70
+  table:
+    - {issuer: federal,  doc_type: constitution, rank: 10}
+    - {issuer: federal,  doc_type: act,          rank: 20}
+    - {issuer: federal,  doc_type: ordinance,    rank: 20}
+    - {issuer: federal,  doc_type: rule,         rank: 30}
+    - {issuer: province, doc_type: act,          rank: 40}
+    - {issuer: province, doc_type: rule,         rank: 45}
+    - {issuer: kmc,      doc_type: act,          rank: 50}
+    - {issuer: kmc,      doc_type: budget,       rank: 50}
+    - {issuer: kmc,      doc_type: bylaw,        rank: 60}
+    - {issuer: kmc,      doc_type: regulation,   rank: 60}
+    - {issuer: kmc,      doc_type: rule,         rank: 60}
+    # directives, criteria, procedures, policies and everything else: `default` (70)
+
+# -------------------------------------------------------------------------------------
+#  5. titles: how titles are normalised before matching
+# -------------------------------------------------------------------------------------
+titles:
+  digits: devanagari                  # map ०-९ to 0-9 before matching (or: none)
+  # Removed from the start of a title when comparing names (issuer prefixes).
+  strip_prefixes:
+    - 'काठमाडौ[ँं]\s*महानगरपालिका(को)?'
+    - '^नेपाल\s+'
+  # Removed anywhere to get base_title, the "same law, different edition" key.
+  base_title_remove:
+    - '\(.*?\)'                         # bracketed English names, notes
+    - '\d{4}([_/\-]\d{2,4})?'           # years such as 2080 or 2080/81
+    - '(पहिलो|दोस्रो|तेस्रो|चौथो)?\s*संशोधन'  # "(first) amendment"
+  # Spellings treated as the same word when comparing titles: [variant, canonical].
+  equivalent_spellings:
+    - ['छात्राबास', 'छात्रावास']
+
+# -------------------------------------------------------------------------------------
+#  6. classification: derive doc_type, issuer, year and is_amendment from a document
+# -------------------------------------------------------------------------------------
+classification:
+  # Starting values from the category the source listed the document under.
+  default: {doc_type: other, issuer: kmc}
+  categories:                         # KMC law library: /np/contents/law/<category>
+    act:            {doc_type: act,        issuer: kmc}
+    by-law:         {doc_type: bylaw,      issuer: kmc}
+    criteria:       {doc_type: criteria,   issuer: kmc}
+    directives:     {doc_type: directive,  issuer: kmc}
+    procedure:      {doc_type: procedure,  issuer: kmc}
+    regulation:     {doc_type: regulation, issuer: kmc}
+    others:         {doc_type: other,      issuer: kmc}
+    existing-laws:  {doc_type: other,      issuer: kmc}
+    federal-law:    {doc_type: act,        issuer: federal}
+    provincial-law: {doc_type: act,        issuer: province}
+
+  # Title keyword -> doc_type. First match wins, so put specific words first
+  # (नियमावली before ऐन, because "... ऐन अन्तर्गतको नियमावली" is a rule).
+  title_doc_types:
+    - {pattern: 'अध्यादेश',   doc_type: ordinance}
+    - {pattern: 'नियमावली',   doc_type: rule}
+    - {pattern: 'विनियमावली', doc_type: regulation}
+    - {pattern: 'विनियम',     doc_type: regulation}
+    - {pattern: 'उपनियम',     doc_type: bylaw}
+    - {pattern: 'निर्देशिका', doc_type: directive}
+    - {pattern: 'कार्यविधि',  doc_type: procedure}
+    - {pattern: 'मापदण्ड',    doc_type: criteria}
+    - {pattern: 'नीति',       doc_type: policy}
+    - {pattern: 'बजेट',       doc_type: budget}
+    - {pattern: 'ऐन',         doc_type: act}
+
+  # Ordered overrides, applied after the two steps above. EVERY rule whose `when`
+  # matches is applied, top to bottom (a later rule sees earlier rules' results).
+  #   when: conditions, all must hold. Available conditions:
+  #     title / title_not          regex that must / must not match the title
+  #     category / category_not    list of categories (in / not in)
+  #     doc_type / doc_type_not    list of doc types (in / not in)
+  #     issuer / issuer_not        list of issuers (in / not in)
+  #     year_lt / year_gte         year below / at least this number
+  #     is_amendment               true / false
+  #     any                        list of condition blocks; at least one must hold
+  #   set:  fields to set (doc_type, issuer)
+  rules:
+    - name: constitution
+      when: {title: 'संविधान'}
+      set: {doc_type: constitution, issuer: federal}
+
+    - name: provincial_law
+      when: {title: 'प्रदेश', doc_type: [act, rule, ordinance]}
+      set: {issuer: province}
+
+    # Local bodies could not pass acts or rules before the Local Government Operation
+    # Act 2074, so an act without a KMC prefix is a federal one when it is older than
+    # 2074, listed outside the KMC-made categories, or a known federal title.
+    - name: unprefixed_act_is_federal
+      when:
+        issuer: [kmc]
+        doc_type: [act, rule, ordinance]
+        title_not: 'महानगरपालिका|कामपा|का\.म\.पा|नगरपालिका|नगर\s*सभा|गाउँपालिका'
+        any:
+          - {year_lt: 2074}
+          - {category_not: [act, by-law, regulation, criteria, directives, procedure]}
+          - {title: 'स्थानीय\s*सरकार\s*सञ्चालन|स्थानीय\s*स्वायत्त?\s*शासन|खाद्य\s*स्वच्छता|उपभोक्ता\s*संरक्षण|^कम्पनी\s*ऐन|^श्रम\s*ऐन|औद्योगिक\s*व्यवसाय|^आयकर|मूल्य\s*अभिवृद्धि\s*कर|^भवन\s*ऐन|विदेशी\s*लगानी|अन्तर\s*सरकारी\s*वित्त|वातावरण\s*संरक्षण|फोहोरमैला\s*व्यवस्थापन\s*ऐन|सार्वजनिक\s*खरिद'}
+      set: {issuer: federal}
+
+  year:
+    pattern: '(?<!\d)(\d{4})(?!\d)'    # first capture group = the year
+    min: 1990                          # ignore numbers outside this range
+    max: 2200
+    pick: max                          # several years in a title: max | min | first | last
+
+  amendment:
+    title: 'संशोधन'                    # a title matching this is an amendment, never a new edition
+
+# -------------------------------------------------------------------------------------
+#  7. series: newer editions supersede older ones
+# -------------------------------------------------------------------------------------
+#  Each document joins the FIRST series rule it matches (so a specific rule above wins
+#  over the generic one below it). Documents with the same `key` (and the same values of
+#  every `group_by` field) form one series, ordered by year.
+#    match     conditions, same language as classification `when`
+#    key       series name. A fixed text puts all matching documents in one series;
+#              "{base_title}" (or any document field in braces) groups by that field.
+#    group_by  extra fields that must be equal inside a series
+#    relation  relation created from newer to older edition (usually supersedes)
+#    link      consecutive = each edition supersedes the one before it
+#              latest      = the newest edition supersedes all older ones
+#    same_year what to do with two editions of the same year:
+#              skip = do nothing, review = suggest the later-published one (review queue)
+#    source    series (normal) or heuristic (always goes to review)
+series:
+  # KMC re-issues its economic act (आर्थिक ऐन) every fiscal year under changing titles:
+  #   कामपा आर्थिक ऐन २०७८ -> ... आर्थिक ऐन, २०७९ -> ... बनेको आर्थिक ऐन, २०८०
+  - name: annual_economic_act
+    match: {title: 'आर्थिक\s*ऐन', is_amendment: false}
+    key: 'आर्थिक ऐन'
+    group_by: [issuer]
+    relation: supersedes
+    link: consecutive
+    same_year: review
+    source: series
+    note: 'annual economic act: each fiscal year''s act replaces the previous one'
+
+  - name: annual_appropriation_act
+    match: {title: 'विनियोजन\s*ऐन', is_amendment: false}
+    key: 'विनियोजन ऐन'
+    group_by: [issuer]
+    relation: supersedes
+    link: consecutive
+    same_year: review
+    source: series
+    note: 'annual appropriation act'
+
+  # Same title apart from the year (राजस्व ऐन २०८१ -> राजस्व ऐन २०८२).
+  - name: same_base_title
+    match: {is_amendment: false, doc_type_not: [budget]}
+    key: '{base_title}'
+    group_by: [issuer, doc_type]
+    relation: supersedes
+    link: consecutive
+    same_year: skip
+    source: series
+    note: 'same title, newer year'
+
+# -------------------------------------------------------------------------------------
+#  8. explicit_text: relations the documents state themselves
+# -------------------------------------------------------------------------------------
+#  A name found in the text is looked up among the documents:
+#    exact match (same normalised base title and year) -> source explicit_text (auto)
+#    fuzzy match (title trigram similarity >= fuzzy_min) -> source heuristic (review queue)
+explicit_text:
+  # "... स्थानीय स्वायत्त शासन ऐन, २०५५ खारेज गरिएको छ" in the repeal section of a newer law.
+  repeal_clause:
+    enabled: true
+    relation: repeals
+    provision_pattern: 'खारेज'         # look only in provisions whose heading or text matches
+    sentence_split: '[।\n]|\(\s*\d+\s*\)'
+    trigger: 'खारेज'                   # sentence must contain this
+    # Law names in a matching sentence; capture group 1 = full name, group 2 = its year.
+    name_pattern: '((?:[^\s।,;:()\d]+\s+){1,8}?(?:ऐन|नियमावली|विनियमावली|नियमहरू|कार्यविधि|निर्देशिका|मापदण्ड|उपनियम)\s*,?\s*(\d{4}))'
+    strip_name_prefix: '^(देहायका|देहायको|यो|सो|तथा|र)\s+'
+    target_must_be_older: true
+    fuzzy_min: 0.6
+
+  # "<X> लाई संशोधन गर्न बनेको ऐन": the title names the law it amends.
+  amendment_title:
+    enabled: true
+    relation: amends
+    pattern: '(.+?)\s*लाई\s*संशोधन'    # group 1 = the amended law's name
+    fuzzy_min: 0.45
+
+# -------------------------------------------------------------------------------------
+#  9. duplicates: the same document published twice
+# -------------------------------------------------------------------------------------
+#  The kept copy is the one already embedded (most chunks), then the oldest. The other
+#  becomes status `duplicate` and loses its provisions and chunks.
+duplicates:
+  exact_text:                         # identical text after removing spaces/punctuation
+    enabled: true
+    min_chars: 200
+    source: explicit_text             # auto-applied
+  near_identical:                     # same normalised title + year, text >= min_ratio % alike
+    enabled: true
+    min_ratio: 95
+    source: heuristic                 # review queue
+
+# -------------------------------------------------------------------------------------
+#  10. declared: facts you assert by hand (curated, versioned in git)
+# -------------------------------------------------------------------------------------
+#  For things the documents don't show, e.g. a federal act that repealed a law in the
+#  KMC library but is not itself in the library. Source `declared` (priority 90).
+#    target   the document this is about: `title` regex (matched against the title with
+#             strip_prefixes removed) + `year`
+#    by       the document that causes it; if it isn't in the database the status is still
+#             set, with the name in the note
+#    relation any type from `relations`
+#    cite     where it says so (section, gazette ...), shown in the status note
+#    checked  when someone last verified this (YYYY-MM-DD)
+declared:
+  - {relation: repeals, target: {title: 'स्थानीय\s*स्वायत्त?\s*शासन\s*ऐन', year: 2055},
+     by: {title: 'स्थानीय सरकार सञ्चालन ऐन', year: 2074}, cite: 'दफा १३६', checked: 2026-12-11}
+  - {relation: repeals, target: {title: 'स्थानीय\s*स्वायत्त?\s*शासन\s*नियमावली', year: 2056},
+     by: {title: 'स्थानीय सरकार सञ्चालन ऐन', year: 2074}, cite: 'parent act (स्थानीय स्वायत्त शासन ऐन, २०५५) repealed',
+     checked: 2026-12-11}
+  - {relation: repeals, target: {title: '^खाद्य\s*ऐन', year: 2023},
+     by: {title: 'खाद्य स्वच्छता तथा गुणस्तर ऐन', year: 2081}, cite: 'खारेजी दफा', checked: 2026-12-11}
+  - {relation: repeals, target: {title: '^पशु\s*आहार\s*ऐन', year: 2033},
+     by: {title: 'खाद्य स्वच्छता तथा गुणस्तर ऐन', year: 2081}, cite: 'खारेजी दफा', checked: 2026-12-11}
+  - {relation: repeals, target: {title: 'उपभोक्ता\s*संरक्षण\s*ऐन', year: 2054},
+     by: {title: 'उपभोक्ता संरक्षण ऐन', year: 2075}, cite: 'खारेजी दफा', checked: 2026-12-11}
+  - {relation: repeals, target: {title: '^कम्पनी\s*ऐन', year: 2053},
+     by: {title: 'कम्पनी ऐन', year: 2063}, cite: 'खारेजी दफा', checked: 2026-12-11}
+  - {relation: repeals, target: {title: '^श्रम\s*ऐन', year: 2048},
+     by: {title: 'श्रम ऐन', year: 2074}, cite: 'खारेजी दफा', checked: 2026-12-11}
+  - {relation: repeals, target: {title: 'औद्योगिक\s*व्यवसाय\s*ऐन', year: 2049},
+     by: {title: 'औद्योगिक व्यवसाय ऐन', year: 2073}, cite: 'खारेजी दफा', checked: 2026-12-11}
+  - {relation: repeals, target: {title: 'औद्योगिक\s*व्यवसाय\s*ऐन', year: 2073},
+     by: {title: 'औद्योगिक व्यवसाय ऐन', year: 2076}, cite: 'खारेजी दफा', checked: 2026-12-11}
+  - {relation: repeals, target: {title: 'विदेशी\s*लगानी\s*(तथा|र)\s*प्रविधि\s*हस्तान्तरण\s*ऐन', year: 2049},
+     by: {title: 'विदेशी लगानी तथा प्रविधि हस्तान्तरण ऐन', year: 2075}, cite: 'खारेजी दफा', checked: 2026-12-11}
+  - {relation: repeals, target: {title: '^आयकर\s*ऐन', year: 2031},
+     by: {title: 'आयकर ऐन', year: 2058}, cite: 'खारेजी दफा', checked: 2026-12-11}

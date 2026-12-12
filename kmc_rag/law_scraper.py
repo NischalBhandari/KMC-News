@@ -12,7 +12,7 @@ import logging
 
 from .config import settings
 from .db import connect
-from .laws import CATEGORIES, classify
+from .laws import categories as law_categories, classify
 from .parse import parse_last_page, parse_listing
 from .scraper import PoliteClient, download_pending, fetch_details, upsert_stubs
 
@@ -23,7 +23,7 @@ def scrape_laws(categories: list[str] | None = None, download_files: bool = True
     http = PoliteClient()
     stats = {"pages": 0, "items": 0, "new_docs": 0, "details": 0, "files": 0}
     with connect() as conn:
-        for cat in categories or list(CATEGORIES):
+        for cat in categories or law_categories():
             page, last = 1, None
             while True:
                 r = http.get(f"{settings.base_url}/np/contents/law/{cat}?page={page}")

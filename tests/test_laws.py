@@ -1,4 +1,4 @@
-from kmc_rag.laws import (amendment_target, base_title, classify, extract_rules, looks_like_table,
+from kmc_rag.laws import (base_title, classify, extract_rules, looks_like_table,
                           split_provisions)
 from kmc_rag.search import tokens
 
@@ -67,7 +67,6 @@ def test_classify_and_versions():
     assert classify("व्यवसाय कर उपनियम, २०६९", "by-law")["doc_type"] == "bylaw"
     assert base_title("काठमाडौँ महानगरपालिकाको आर्थिक ऐन ( पहिलो संशोधन २०८१ )") == "आर्थिक ऐन"
     t = "काठमाडौँ महानगरपालिका महानगर प्रहरी ऐन २०८० लाई संशोधन गर्न बनेका ऐन २०८२"
-    assert amendment_target(t) == "महानगर प्रहरी ऐन २०८०"
     assert classify(t, "act")["is_amendment"]
 
 
@@ -84,21 +83,15 @@ def test_federal_issuer_for_unprefixed_old_acts():
     assert classify("व्यवसाय कर उपनियम, २०६९", "by-law")["issuer"] == "kmc"
 
 
-def test_repeal_clause_names():
-    from kmc_rag.laws import repealed_names
-    t = ("१३६. खारेजी र बचाउ : (१) स्थानीय स्वायत्त शासन ऐन, २०५५ खारेज गरिएको छ ।\n"
-         "(२) खाद्य ऐन, २०२३ र पशु आहार ऐन, २०३३ खारेज गरिएका छन् ।\n(३) यो ऐन बमोजिम भएको मानिनेछ ।")
-    assert repealed_names(t) == [("स्थानीय स्वायत्त शासन ऐन, २०५५", 2055), ("खाद्य ऐन, २०२३", 2023),
-                                 ("पशु आहार ऐन, २०३३", 2033)]
-
-
 def test_duplicate_text_helpers():
-    from kmc_rag.laws import norm_title, text_hash, unique_texts
+    from kmc_rag.laws import text_hash, unique_texts
     a = "अनुसूची-९\nविज्ञापन करको दररेट " * 20
     assert unique_texts([a, a.replace("\n", "  "), "अर्को"]) == [a, "अर्को"]
     assert text_hash(a) == text_hash(a.replace(" ", "\n"))
-    assert norm_title("छात्राबास (होस्टल) संचालन सम्बन्धि मापदण्ड, २०८०") == \
-        norm_title("छात्रावास (होस्टल) संचालन सम्बन्धि मापदण्ड २०८०")
+    from kmc_rag.precedence_config import load
+    cfg = load()
+    assert cfg.title_key("छात्राबास (होस्टल) संचालन सम्बन्धि मापदण्ड, २०८०") == \
+        cfg.title_key("छात्रावास (होस्टल) संचालन सम्बन्धि मापदण्ड २०८०")
 
 
 def test_search_dedupe_key_ignores_title_header():

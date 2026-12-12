@@ -172,27 +172,53 @@ each item is an ordinary KMC notice page with a PDF. The Nitro worker then handl
 - **Parse:** `law parse` splits each law into provisions, pulls out numeric rules and links versions.
 - **Embed:** the provisions are embedded with bge-m3.
 
-**Precedence.** Retrieval excludes `superseded` and `repealed` text by default. Pass `--include-superseded` to see what changed.
-- **Automatic:** among laws with the same issuer, type and base title, the newer year `replaces` the older one, and
-  the older one's provisions get `effective_to`. A title like "<X> लाई संशोधन गर्न बनेको ऐन" `amends` X, and X becomes `amended`.
-- **Repeals:** a law's repeal section ("खारेजी": "... ऐन, २०५५ खारेज गरिएको छ") marks the named older law `repealed`.
-  A short curated list (`KNOWN_REPEALS` in `laws.py`) covers federal repeals the KMC library does not show, such as
-  स्थानीय स्वायत्त शासन ऐन, २०५५ (repealed by स्थानीय सरकार सञ्चालन ऐन, २०७४) and खाद्य ऐन, २०२३ (repealed by खाद्य
-  स्वच्छता तथा गुणस्तर ऐन, २०८१). Unprefixed acts from before 2074 are classified as federal (rank 20), not KMC.
-  With `--include-superseded`, old text ranks at half its score and carries a REPEALED/SUPERSEDED warning plus `replaced_by`.
-- **Annual acts:** KMC's आर्थिक ऐन (and विनियोजन ऐन) is re-issued every fiscal year under changing titles. Each year's act
-  replaces the previous one, so `कामपा आर्थिक ऐन २०७८` becomes `superseded` once the २०७९/२०८० act is in the library.
-- **Duplicates:** when KMC publishes the same law twice (two pages, or the same PDF under two URLs), only one copy is
-  kept. The other gets status `duplicate` and loses its provisions and chunks. Search also drops repeated text.
-- **Existing data:** `kmc-rag law refresh` re-classifies, removes duplicates and re-links versions and repeals. It does no
-  OCR or embedding, so it is safe to run on the server.
-- **Manual decisions always win:**
-  ```bash
-  kmc-rag law list
-  kmc-rag law relate 41 replaces 17 --note "Food Hygiene and Quality Act 2081 replaced Food Act 2023"
-  kmc-rag law status 17 repealed --note "checked on lawcommission.gov.np 2026-12-11"
-  kmc-rag law rules --topic signboard
-  ```
+**Precedence: rules in `config/precedence.yaml`.** Which version of a law is current, and why, is decided by a
+commented YAML file in git. The code is a generic engine, so the same file shape works for any corpus where documents
+replace each other (policies, manuals, price lists). Read the comments in the file for the full schema. In short:
+
+| YAML section | What it controls |
+|---|---|
+| `statuses` | every status, whether search hides it (`searchable`), whether it ends the text's effect (`ends_effect`), and the warning shown with results |
+| `defaults` | status when nothing points at a document (`in_force`; `budget` → `unknown`) |
+| `relations` | relation types (`repeals`, `supersedes`, `amends`, `duplicate_of` ...), the status each gives its target, and tie-break `strength` |
+| `sources` | who says so, by priority: `manual` > `declared` > `explicit_text` > `series` > `heuristic`; `apply: auto` or `review` |
+| `ranks` | authority by issuer and doc type (federal act 20 … KMC directive 70) |
+| `titles` | digit normalisation, issuer prefixes, the base-title key, equivalent spellings |
+| `classification` | category → type/issuer, title keyword → type, ordered `when`/`set` rules (e.g. unprefixed pre-2074 acts are federal), year and amendment detection |
+| `series` | editions that replace each other, e.g. the yearly आर्थिक ऐन whatever its title, or "same title, newer year" |
+| `explicit_text` | relations the text states: repeal clauses (खारेज) and "<X> लाई संशोधन" amendment titles |
+| `duplicates` | identical text (auto) and near-identical copies (review) |
+| `declared` | hand-curated facts, e.g. स्थानीय स्वायत्त शासन ऐन, २०५५ repealed by स्थानीय सरकार सञ्चालन ऐन, २०७४ (दफा १३६) |
+
+**How a status is decided** (first match wins):
+1. A manual override (`law status`). It is kept in `legal_status_override`, and `law refresh` never touches it.
+2. A confirmed duplicate becomes `duplicate`.
+3. Otherwise, among the active relations pointing at the document, the one from the highest-priority source wins. Ties go
+   to the higher `strength`, then to the newer document.
+4. Otherwise, the default status.
+
+**Heuristic matches are never applied automatically.** Fuzzy title matches, same-year editions and near-identical copies
+wait in a review queue. Approvals and rejections are stored, so a rejected suggestion never comes back after a refresh.
+
+```bash
+kmc-rag law config                       # validate the YAML, print a summary (no DB changes)
+kmc-rag law config --classify "कामपा आर्थिक ऐन २०७८" --category act   # try the classification rules
+kmc-rag law refresh                      # apply the YAML: re-classify, duplicates, relations, statuses
+kmc-rag law review                       # pending suggestions
+kmc-rag law approve 12 15                # or: --rule amendment_title
+kmc-rag law reject 13 --note "different law"
+kmc-rag law explain 208                  # why a law has its status (override, relations, rules applied)
+kmc-rag law status 17 repealed --note "checked on lawcommission.gov.np"   # manual override
+kmc-rag law status 17 --clear
+kmc-rag law relate 41 repeals 17 --note "..."   # manual relation; `law unrelate <id>` removes it
+kmc-rag law list
+```
+
+Search and the MCP tools are read-only. They read the YAML for hidden statuses, warnings and `hidden_result_factor`, and
+pick up edits without a restart. Status changes happen only through the CLI. A pending suggestion appears in `get_law`
+under `unconfirmed_suggestions`, never as fact. Rejecting a duplicate after it was applied restores the copy, and the next
+worker run re-parses and re-embeds it. With `--include-superseded`, old text ranks lower and carries its warning plus
+`replaced_by`.
 
 **Hybrid search.** Results are fused (reciprocal rank fusion) from two rankings:
 - **Vector:** bge-m3 similarity.
