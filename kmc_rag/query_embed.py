@@ -124,7 +124,16 @@ def encode_query(text: str) -> np.ndarray | None:
     except Exception as e:  # never let search die because of the embedder
         log.error("query embedder unavailable: %s", e)
         return None
-    return None if enc is None else enc([text])[0]
+    return None if enc is None else _vector(text)
+
+
+@lru_cache(maxsize=256)
+def _vector(text: str) -> np.ndarray:
+    """Cached: /ask runs an in-force and a superseded search for the same question, and callers
+    repeat questions. On the Celeron one embedding costs about a second."""
+    v = _encoder()([text])[0]
+    v.setflags(write=False)
+    return v
 
 
 def bench(n: int = 5) -> dict:

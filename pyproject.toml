@@ -26,7 +26,8 @@ embed = ["sentence-transformers>=3.0"]
 # GPU OCR on the worker machine (see README "Nitro worker")
 surya = ["surya-ocr>=0.24"]
 # Always-on server: embed questions with int8 ONNX bge-m3 (no PyTorch)
-server = ["onnxruntime>=1.18", "tokenizers>=0.19", "huggingface-hub>=0.24"]
+server = ["onnxruntime>=1.18", "tokenizers>=0.19", "huggingface-hub>=0.24",
+          "fastapi>=0.110", "uvicorn>=0.29"]   # /ask REST API for the TOMDUM voice agent
 
 [project.scripts]
 kmc-rag = "kmc_rag.cli:main"

@@ -268,6 +268,21 @@ Nitro, use the `mcp-remote` bridge (needs Node.js):
     "command": "npx", "args": ["-y", "mcp-remote", "http://192.168.0.51:8765/mcp", "--allow-http"] } } }
 ```
 
+### Short-answer REST API for the TOMDUM voice agent (on 192.168.0.51:8766)
+
+`install_server.sh` also installs `kmc-ask.service`: `GET /ask?q=<question>&lang=en|ne` returns one voice-length answer
+(`say`: the law, provision and key number, any SUPERSEDED/REPEALED/amended warning, then "please confirm at your
+ward office"), plus `source_url` for an SMS or chat link and the top 3 `sources`. It reuses `search.py` (in-force
+provisions only; a second search over superseded laws adds "X is no longer in force; it was replaced by Y") and
+`legal_rule` for the number. Read-only, LAN only (ufw), answers cached for 10 minutes. Set `KMC_ASK_API_KEY` in `.env`
+to require an `X-API-Key` header.
+```bash
+curl "http://192.168.0.51:8766/health"
+curl -G "http://192.168.0.51:8766/ask" --data-urlencode "q=how big can a shop signboard be" -H "X-API-Key: $KEY"
+journalctl -u kmc-ask -f
+```
+`http://192.168.0.51:8766/docs` lets you try it from the laptop browser.
+
 ## Usage
 
 ```powershell
